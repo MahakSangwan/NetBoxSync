@@ -142,20 +142,21 @@ def test_dry_run_sends_the_device(workdir: Path, fake_netbox: FakeNetBox) -> Non
     assert device["custom_fields"] == {"chassis_serial": {"text": "FDO12345678"}}
 
 
-def test_device_types_file_next_to_the_device_file_is_used(
-    workdir: Path, fake_netbox: FakeNetBox
-) -> None:
-    (workdir / "device_types.yaml").write_text(
-        "device_types:\n  N9K-C93180YC-EX:\n    u_height: 2\n"
-    )
+def test_dry_run_refers_to_the_netbox_type(workdir: Path, fake_netbox: FakeNetBox) -> None:
     assert cli.main(["ingest", "sw1.yaml", "--dry-run"]) == cli.EXIT_OK
     (out,) = (workdir / "dryrun").glob("*.json")
-    assert json.loads(out.read_text())["entities"][0]["device"]["device_type"]["u_height"] == 2
+    device_type = json.loads(out.read_text())["entities"][0]["device"]["device_type"]
+    assert device_type["model"] == "Nexus 93180YC-EX"
+    assert device_type["part_number"] == "N9K-C93180YC-EX"
 
 
-def test_missing_device_types_file_given_explicitly(workdir: Path) -> None:
-    code = cli.main(["ingest", "sw1.yaml", "--dry-run", "--no-check", "--device-types", "no.yaml"])
-    assert code == cli.EXIT_INPUT
+def test_ingest_refuses_a_type_netbox_lacks(
+    workdir: Path, fake_netbox: FakeNetBox, caplog: pytest.LogCaptureFixture
+) -> None:
+    fake_netbox.type_list = []
+    assert cli.main(["ingest", "sw1.yaml", "--dry-run"]) == cli.EXIT_FAILED
+    assert "import-types" in caplog.text
+    assert not (workdir / "dryrun").exists()
 
 
 def test_check_runs_device_checks_with_a_snapshot(

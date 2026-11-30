@@ -2,12 +2,15 @@
 
 Building (D17): one Diode Device entity. Reference objects are sent by name
 only (plus what places them: a rack's site and location, a site's region),
-so an existing one is matched and left as it is; only the device, its type
-and its platform are described in full. The device type's physical facts are
-sent only when device_types.yaml has them, so NetBox's values stand otherwise.
+so an existing one is matched and left as it is; only the device and its
+platform are described in full. The device type is imported from the library
+beforehand (D29) and referred to by its NetBox model, never described, so the
+imported type (and its templates) is never changed.
 
-Checking (D18, D19), before ingest:
+Checking (D18, D19, D29), before ingest:
 - the `chassis_serial` custom field exists, on devices, and is unique;
+- the device type is in NetBox: found by manufacturer and part number (the
+  model the device reports), since the model name is only a display name;
 - which existing device this one is: by name in its site, and by chassis
   serial anywhere. Diode matches the same way, name first: a different name
   with a known serial is a rename, a known name with a new serial is a
@@ -68,7 +71,6 @@ def platform_name(inp: IngestInput) -> str:
 def build(inp: IngestInput) -> list[Any]:
     df, facts = inp.device_file, inp.facts
     manufacturer = Manufacturer(name=facts.vendor)
-    override = inp.device_type_override
     location = Location(name=df.location, site=Site(name=df.site)) if df.location else None
     device = Device(
         name=facts.hostname,
@@ -80,13 +82,12 @@ def build(inp: IngestInput) -> list[Any]:
         position=df.position,
         face=df.face,
         role=DeviceRole(name=df.role),
+        # The part number is sent too, but Diode matches on model, so the
+        # check makes sure the type exists and supplies its model.
         device_type=DeviceType(
-            model=facts.model,
+            model=inp.device_type.model if inp.device_type else None,
             part_number=facts.model,
             manufacturer=manufacturer,
-            u_height=override.u_height if override else None,
-            is_full_depth=override.is_full_depth if override else None,
-            airflow=override.airflow if override else None,
         ),
         platform=Platform(
             name=platform_name(inp),
@@ -106,6 +107,7 @@ def check(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
     """Add the device checks to a report from `check_device_file`."""
     if not _check_custom_field(reader, report):
         return
+    _check_device_type(inp, reader, report)
     site = _existing(reader, Creatable.SITE, inp.device_file.site)
     current = _identify(inp, reader, site, report)
     _check_rack_space(inp, reader, site, current, report)
@@ -131,6 +133,37 @@ def _check_custom_field(reader: NetBoxReader, report: CheckReport) -> bool:
         )
         return False
     return True
+
+
+def netbox_device_types(inp: IngestInput, reader: NetBoxReader) -> list[DeviceTypeRecord]:
+    """NetBox's types with this device's manufacturer and part number (its model)."""
+    vendor, part_number = inp.facts.vendor, inp.facts.model
+    return [
+        t
+        for t in reader.device_types(part_number=part_number)
+        if t.manufacturer == vendor and t.part_number == part_number
+    ]
+
+
+def _check_device_type(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
+    what = f"device type {inp.facts.vendor} {inp.facts.model!r}"
+    found = netbox_device_types(inp, reader)
+    if not found:
+        report.errors.append(
+            f"{what} isn't in NetBox (looked up by part number); import it first: "
+            "netboxsync import-types"
+        )
+    elif len(found) > 1:
+        report.errors.append(
+            f"{what} matches {len(found)} device types by part number ("
+            + ", ".join(f"#{t.id} {t.model!r}" for t in found)
+            + "); delete the extra ones"
+        )
+    elif found[0].interface_template_count == 0:
+        report.warnings.append(
+            f"{what} is NetBox's #{found[0].id} {found[0].model!r}, which has no interfaces: "
+            "a new device gets none. If Diode created it, delete it and run import-types"
+        )
 
 
 def _existing(reader: NetBoxReader, kind: Creatable, name: str, site_id: int | None = None) -> Any:
@@ -206,31 +239,12 @@ class _Size:
     is_full_depth: bool
 
 
-def _our_size(inp: IngestInput, reader: NetBoxReader) -> _Size:
-    """device_types.yaml, else the type already in NetBox, else NetBox's defaults."""
-    override = inp.device_type_override
-    existing = [
-        t for t in reader.device_types(model=inp.facts.model) if t.manufacturer == inp.facts.vendor
-    ]
-    known = existing[0] if len(existing) == 1 else None
-
-    def pick(ours: Any, theirs: Any, default: Any) -> Any:
-        if ours is not None:
-            return ours
-        return theirs if theirs is not None else default
-
-    return _Size(
-        u_height=pick(
-            override.u_height if override else None,
-            known.u_height if known else None,
-            DEFAULT_U_HEIGHT,
-        ),
-        is_full_depth=pick(
-            override.is_full_depth if override else None,
-            known.is_full_depth if known else None,
-            DEFAULT_FULL_DEPTH,
-        ),
-    )
+def _our_size(inp: IngestInput) -> _Size:
+    """The NetBox type's size, else NetBox's defaults (the check reports a missing type)."""
+    t = inp.device_type
+    if t is None:
+        return _Size(DEFAULT_U_HEIGHT, DEFAULT_FULL_DEPTH)
+    return _Size(t.u_height, t.is_full_depth)
 
 
 def _check_rack_space(
@@ -246,7 +260,7 @@ def _check_rack_space(
     rack = _existing(reader, Creatable.RACK, df.rack, site.id)
     if rack is None:
         return  # a new rack is empty
-    ours = _our_size(inp, reader)
+    ours = _our_size(inp)
     if ours.u_height == 0:
         return
     our_units = (df.position, df.position + ours.u_height)
@@ -305,7 +319,7 @@ def expected(inp: IngestInput) -> dict[str, Any]:
         "position": df.position,
         "face": df.face,
         "role": df.role,
-        "device_type": facts.model,
+        "device_type": inp.device_type.model if inp.device_type else None,
         "platform": platform_name(inp),
     }
     return {k: v for k, v in fields.items() if v is not None}

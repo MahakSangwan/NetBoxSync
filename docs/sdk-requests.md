@@ -1,6 +1,11 @@
 # netsdk requests from NetBoxSync
 
-Requested 2026-11-25, against netsdk v0.1.0 (`cisco-ios`, `cisco-nxos`).
+> **On hold (2026-11-30); not sent.** Interface types now come from the
+> community device type library (decisions D29, D30), so slice 2 needs no new
+> getter. `get_interface_capabilities()` is dropped; `get_transceivers()` and
+> `get_modules()` are kept for the later modules slice and will be revised then.
+
+Drafted 2026-11-25, against netsdk v0.1.0 (`cisco-ios`, `cisco-nxos`).
 
 NetBoxSync writes interfaces to NetBox with their physical type, and models
 hardware the way NetBox 4.6 recommends: every pluggable cage is a *module

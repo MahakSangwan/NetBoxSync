@@ -1,4 +1,4 @@
-"""Input files: one YAML file per device, and an optional device-types file.
+"""Input files: one YAML file per device.
 
 Everything a device can't tell us about itself (where it is, what role it
 plays, how to reach it) is written down here by hand (D3). Unknown keys are
@@ -99,40 +99,6 @@ class DeviceFile(_Strict):
         )
 
 
-Airflow = Literal[
-    "front-to-rear",
-    "rear-to-front",
-    "left-to-right",
-    "right-to-left",
-    "side-to-rear",
-    "rear-to-side",
-    "bottom-to-top",
-    "top-to-bottom",
-    "passive",
-    "mixed",
-]
-
-
-class DeviceTypeOverride(_Strict):
-    """Physical facts about a model that no device reports (D7)."""
-
-    u_height: float | None = Field(default=None, ge=0, le=1000)
-    is_full_depth: bool | None = None
-    airflow: Airflow | None = None
-
-    @model_validator(mode="after")
-    def _check_height(self) -> Self:
-        if self.u_height is not None and (self.u_height * 2) % 1:
-            raise ValueError("u_height must be a multiple of 0.5")
-        return self
-
-
-class DeviceTypesFile(_Strict):
-    """Overrides keyed by part number, e.g. `N9K-C93180YC-EX`."""
-
-    device_types: dict[Name, DeviceTypeOverride] = {}
-
-
 def _read_yaml(path: Path) -> object:
     try:
         text = path.read_text(encoding="utf-8")
@@ -156,15 +122,5 @@ def load_device_file(path: Path) -> DeviceFile:
     data = _read_yaml(path)
     try:
         return DeviceFile.model_validate(data)
-    except ValidationError as exc:
-        raise ConfigError(_validation_message(path, exc)) from exc
-
-
-def load_device_types_file(path: Path) -> DeviceTypesFile:
-    data = _read_yaml(path)
-    if data is None:
-        return DeviceTypesFile()
-    try:
-        return DeviceTypesFile.model_validate(data)
     except ValidationError as exc:
         raise ConfigError(_validation_message(path, exc)) from exc

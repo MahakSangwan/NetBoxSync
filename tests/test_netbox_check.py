@@ -28,7 +28,7 @@ class FakeNetBox:
     ) -> None:
         self.objects = objects
         self.device_list = devices or []
-        self.type_list = device_types or []
+        self.type_list = device_types if device_types is not None else [NEXUS]
         self.custom_fields = custom_fields if custom_fields is not None else [CHASSIS_SERIAL]
 
     def find(
@@ -64,17 +64,29 @@ class FakeNetBox:
         ]
 
     def device_types(
-        self, *, model: str | None = None, type_id: int | None = None
+        self, *, part_number: str | None = None, type_id: int | None = None
     ) -> list[DeviceTypeRecord]:
         return [
             t
             for t in self.type_list
-            if (model is None or t.model == model) and (type_id is None or t.id == type_id)
+            if (part_number is None or t.part_number == part_number)
+            and (type_id is None or t.id == type_id)
         ]
 
     def custom_field(self, name: str) -> CustomFieldRecord | None:
         return next((cf for cf in self.custom_fields if cf.name == name), None)
 
+
+#: The type of the conftest device, as import-types leaves it in NetBox.
+NEXUS = DeviceTypeRecord(
+    50,
+    "Nexus 93180YC-EX",
+    "Cisco",
+    1.0,
+    True,
+    part_number="N9K-C93180YC-EX",
+    interface_template_count=54,
+)
 
 CHASSIS_SERIAL = CustomFieldRecord(
     name=CHASSIS_SERIAL_FIELD, object_types=frozenset({"dcim.device"}), type="text", unique=True

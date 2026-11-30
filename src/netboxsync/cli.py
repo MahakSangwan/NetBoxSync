@@ -1,4 +1,4 @@
-"""Command line: ping, check, collect, ingest.
+"""Command line: ping, check, collect, import-types, ingest.
 
 Exit status: 0 success, 1 the run failed, 2 bad input (files or arguments).
 """
@@ -11,17 +11,13 @@ from pathlib import Path
 
 from netboxsync import __version__, devices
 from netboxsync.collect import CollectError, collect, open_device
-from netboxsync.config import (
-    ConfigError,
-    DeviceFile,
-    DeviceTypesFile,
-    load_device_file,
-    load_device_types_file,
-)
+from netboxsync.config import ConfigError, DeviceFile, load_device_file
+from netboxsync.device_types import import_types
 from netboxsync.diode import DryRunIngester, IngestError, connect, new_run_id, send
 from netboxsync.drivers import DRIVERS
 from netboxsync.ingest import build_entities, check_snapshot
 from netboxsync.inputs import IngestInput
+from netboxsync.library import Library, LibraryError, TypeSource, load_local_types
 from netboxsync.netbox import (
     CheckReport,
     NetBoxError,
@@ -29,6 +25,7 @@ from netboxsync.netbox import (
     PynetboxReader,
     check_device_file,
 )
+from netboxsync.netbox_write import PynetboxWriter
 from netboxsync.snapshot import (
     GetterStatus,
     Snapshot,
@@ -41,9 +38,6 @@ from netboxsync.snapshot import (
 log = logging.getLogger("netboxsync")
 
 EXIT_OK, EXIT_FAILED, EXIT_INPUT = 0, 1, 2
-
-#: Looked for next to the device file when --device-types isn't given.
-DEVICE_TYPES_FILE = "device_types.yaml"
 
 
 def device_label(path: Path) -> str:
@@ -70,6 +64,41 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--snapshot-dir", type=Path, default=Path("snapshots"))
     p.add_argument("--session-log-dir", type=Path, default=Path("session_logs"))
 
+    p = sub.add_parser(
+        "import-types",
+        help="import device types from the community library into NetBox (write token)",
+    )
+    p.add_argument(
+        "--snapshot-dir",
+        type=Path,
+        default=Path("snapshots"),
+        help="import the models in each device's latest snapshot here (default: snapshots)",
+    )
+    p.add_argument(
+        "--part-number",
+        action="append",
+        default=[],
+        help="import this part number instead of the snapshots' models (repeatable)",
+    )
+    p.add_argument(
+        "--manufacturer", default="Cisco", help="manufacturer of --part-number (default: Cisco)"
+    )
+    p.add_argument(
+        "--library-ref",
+        help="library commit (or branch) to use; default: the latest on master",
+    )
+    p.add_argument(
+        "--local-types",
+        type=Path,
+        help="directory of device type files in the library's format; they win over the library",
+    )
+    p.add_argument(
+        "--library-cache", type=Path, help="download cache (default: ~/.cache/netboxsync)"
+    )
+    p.add_argument(
+        "--dry-run", action="store_true", help="say what would be imported, write nothing"
+    )
+
     p = sub.add_parser("ingest", help="send a snapshot to NetBox through Diode")
     p.add_argument("device_file", type=Path)
     _snapshot_args(p)
@@ -94,11 +123,6 @@ def _snapshot_args(p: argparse.ArgumentParser) -> None:
         "--snapshot", default="latest", help="snapshot file, or 'latest' (default) for the newest"
     )
     p.add_argument("--snapshot-dir", type=Path, default=Path("snapshots"))
-    p.add_argument(
-        "--device-types",
-        type=Path,
-        help=f"device types file (default: {DEVICE_TYPES_FILE} next to the device file, if any)",
-    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -120,12 +144,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return _check_command(args)
             case "collect":
                 return _collect(args)
+            case "import-types":
+                return _import_types(args)
             case "ingest":
                 return _ingest(args)
     except ConfigError as exc:
         log.error("%s", exc)
         return EXIT_INPUT
-    except (NetBoxError, IngestError, CollectError, SnapshotError) as exc:
+    except (NetBoxError, IngestError, CollectError, SnapshotError, LibraryError) as exc:
         log.error("%s", exc)
         return EXIT_FAILED
     raise AssertionError(f"unhandled command {args.command}")
@@ -179,24 +205,15 @@ def _check(
 def _check_command(args: argparse.Namespace) -> int:
     device_file = load_device_file(args.device_file)
     label = device_label(args.device_file)
+    reader = PynetboxReader.from_env()
     try:
-        inp: IngestInput | None = _input(args, device_file, label)
+        _, snapshot = _snapshot(args, device_file, label)
     except SnapshotError as exc:
         if args.snapshot != "latest":
             raise
         log.warning("%s: %s; checking the device file only", label, exc)
-        inp = None
-    return _check(device_file, label, inp, PynetboxReader.from_env())
-
-
-def _device_types(args: argparse.Namespace) -> DeviceTypesFile:
-    if args.device_types is not None:
-        return load_device_types_file(args.device_types)
-    default = args.device_file.parent / DEVICE_TYPES_FILE
-    if default.is_file():
-        log.info("using device types from %s", default)
-        return load_device_types_file(default)
-    return DeviceTypesFile()
+        return _check(device_file, label, None, reader)
+    return _check(device_file, label, _input(device_file, snapshot, reader), reader)
 
 
 def _snapshot(
@@ -217,9 +234,13 @@ def _snapshot(
     return path, snapshot
 
 
-def _input(args: argparse.Namespace, device_file: DeviceFile, label: str) -> IngestInput:
-    _, snapshot = _snapshot(args, device_file, label)
-    return IngestInput(device_file, snapshot, _device_types(args))
+def _input(device_file: DeviceFile, snapshot: Snapshot, reader: NetBoxReader | None) -> IngestInput:
+    """With the device's NetBox type, when there's a reader and exactly one match."""
+    inp = IngestInput(device_file, snapshot)
+    if reader is None:
+        return inp
+    found = devices.netbox_device_types(inp, reader)
+    return IngestInput(device_file, snapshot, found[0] if len(found) == 1 else None)
 
 
 def _collect(args: argparse.Namespace) -> int:
@@ -236,13 +257,53 @@ def _collect(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _wanted_types(args: argparse.Namespace) -> list[tuple[str, str]]:
+    """(manufacturer, part number) from --part-number, else from the latest snapshots."""
+    if args.part_number:
+        return [(args.manufacturer, pn) for pn in args.part_number]
+    if not args.snapshot_dir.is_dir():
+        raise ConfigError(f"{args.snapshot_dir}: no snapshots; collect first, or use --part-number")
+    wanted = []
+    for folder in sorted(p for p in args.snapshot_dir.iterdir() if p.is_dir()):
+        try:
+            facts = read_snapshot(latest_snapshot_path(args.snapshot_dir, folder.name)).get("facts")
+        except SnapshotError as exc:
+            log.warning("%s: skipped: %s", folder.name, exc)
+            continue
+        log.info("%s: %s %s", folder.name, facts.vendor, facts.model)
+        wanted.append((facts.vendor, facts.model))
+    if not wanted:
+        raise ConfigError(f"{args.snapshot_dir}: no snapshots; collect first, or use --part-number")
+    return wanted
+
+
+def _import_types(args: argparse.Namespace) -> int:
+    wanted = _wanted_types(args)
+    local = load_local_types(args.local_types) if args.local_types else []
+    source = TypeSource(Library(args.library_ref, cache_dir=args.library_cache), local)
+    reader = PynetboxReader.from_env()
+    writer = None if args.dry_run else PynetboxWriter.from_env()
+    report = import_types(wanted, source, reader, writer)
+    for line in report.skipped:
+        log.info("%s", line)
+    for line in report.imported:
+        log.info("%s %s", "would import" if args.dry_run else "imported", line)
+    for line in report.warnings:
+        log.warning("%s", line)
+    for line in report.errors:
+        log.error("%s", line)
+    if not report.ok:
+        log.error("import-types failed (%d errors)", len(report.errors))
+        return EXIT_FAILED
+    return EXIT_OK
+
+
 def _ingest(args: argparse.Namespace) -> int:
     device_file = load_device_file(args.device_file)
     label = device_label(args.device_file)
     path, snapshot = _snapshot(args, device_file, label)
-    inp = IngestInput(device_file, snapshot, _device_types(args))
-
     reader = None if args.no_check else PynetboxReader.from_env()
+    inp = _input(device_file, snapshot, reader)
     if reader is not None and _check(device_file, label, inp, reader) != EXIT_OK:
         return EXIT_FAILED
 

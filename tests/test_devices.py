@@ -7,12 +7,11 @@ import pytest
 from netsdk.cisco.ios import IOSFacts
 
 from netboxsync import devices
-from netboxsync.config import DeviceTypeOverride, DeviceTypesFile
 from netboxsync.inputs import IngestInput
 from netboxsync.netbox import CheckReport, DeviceRecord, DeviceTypeRecord
 from netboxsync.snapshot import GetterResult, GetterStatus, Snapshot, dump_result
 from tests.conftest import device_file
-from tests.test_netbox_check import NETBOX, FakeNetBox
+from tests.test_netbox_check import NETBOX, NEXUS, FakeNetBox
 from tests.test_snapshot import make_snapshot
 
 SERIAL = "FDO12345678"
@@ -21,13 +20,9 @@ MODEL = "N9K-C93180YC-EX"
 
 
 def make_input(
-    types: dict[str, DeviceTypeOverride] | None = None, snapshot: Snapshot | None = None, **df: Any
+    device_type: DeviceTypeRecord | None = NEXUS, snapshot: Snapshot | None = None, **df: Any
 ) -> IngestInput:
-    return IngestInput(
-        device_file(**df),
-        snapshot or make_snapshot(),
-        DeviceTypesFile(device_types=types or {}),
-    )
+    return IngestInput(device_file(**df), snapshot or make_snapshot(), device_type)
 
 
 def record(**overrides: Any) -> DeviceRecord:
@@ -46,7 +41,7 @@ def record(**overrides: Any) -> DeviceRecord:
         "face": None,
         "role": "core-switch",
         "device_type_id": 50,
-        "device_type": MODEL,
+        "device_type": NEXUS.model,
         "platform": "Cisco NX-OS 9.3(9)",
     }
     base.update(overrides)
@@ -83,15 +78,16 @@ def test_device_entity() -> None:
     assert d.location.name == "Hall-A"
     assert (d.rack.name, d.rack.site.name, d.rack.location.name) == ("A-12", "NYC-DC01", "Hall-A")
     assert (d.position, d.face) == (30, "front")
-    assert d.device_type.model == d.device_type.part_number == MODEL
+    assert d.device_type.model == NEXUS.model
+    assert d.device_type.part_number == MODEL
     assert d.device_type.manufacturer.name == "Cisco"
     assert d.platform.name == "Cisco NX-OS 9.3(9)"
     assert d.platform.manufacturer.name == "Cisco"
     assert d.platform.parent.name == "Cisco NX-OS"
 
 
-def test_unset_placement_and_physical_facts_are_not_sent() -> None:
-    # Not sending a field leaves NetBox's value alone.
+def test_unset_placement_and_type_details_are_not_sent() -> None:
+    # Not sending a field leaves NetBox's value alone: the imported type is never changed.
     [entity] = devices.build(make_input())
     d = entity.device
     for name in ("location", "rack", "position", "face"):
@@ -101,11 +97,8 @@ def test_unset_placement_and_physical_facts_are_not_sent() -> None:
         assert not d.device_type.HasField(name), name
 
 
-def test_device_types_file_fills_in_the_physical_facts() -> None:
-    types = {MODEL: DeviceTypeOverride(u_height=2, is_full_depth=False, airflow="rear-to-front")}
-    [entity] = devices.build(make_input(types, region="US-East"))
-    t = entity.device.device_type
-    assert (t.u_height, t.is_full_depth, t.airflow) == (2, False, "rear-to-front")
+def test_region_is_sent_with_the_site() -> None:
+    [entity] = devices.build(make_input(region="US-East"))
     assert entity.device.site.region.name == "US-East"
 
 
@@ -157,6 +150,42 @@ def test_chassis_serial_field_must_be_set_up(fields: list[Any], message: str) ->
     assert len(report.errors) == 1
     assert message in report.errors[0]
     assert report.creates == []  # the other checks don't run
+
+
+# -- device type -------------------------------------------------------------
+
+
+def test_device_type_must_be_in_netbox() -> None:
+    report = run_check(make_input(None), netbox(types=[]))
+    assert not report.ok
+    assert report.errors == [
+        f"device type Cisco {MODEL!r} isn't in NetBox (looked up by part number); "
+        "import it first: netboxsync import-types"
+    ]
+
+
+def test_device_type_is_found_by_part_number_not_model() -> None:
+    # A type Diode made in slice 1 had the part number as its model, and no part number.
+    diode_made = DeviceTypeRecord(60, MODEL, "Cisco", 1.0, True)
+    report = run_check(make_input(None), netbox(types=[diode_made]))
+    assert "isn't in NetBox" in report.errors[0]
+
+
+def test_device_type_of_another_manufacturer_does_not_count() -> None:
+    report = run_check(make_input(None), netbox(types=[replace(NEXUS, manufacturer="Arista")]))
+    assert "isn't in NetBox" in report.errors[0]
+
+
+def test_two_types_with_the_part_number_is_an_error() -> None:
+    report = run_check(make_input(None), netbox(types=[NEXUS, replace(NEXUS, id=61, model="X")]))
+    assert "matches 2 device types" in report.errors[0]
+
+
+def test_type_without_interfaces_is_warned_about() -> None:
+    bare = replace(NEXUS, interface_template_count=0)
+    report = run_check(make_input(bare), netbox(types=[bare]))
+    assert report.ok
+    assert "has no interfaces" in report.warnings[0]
 
 
 # -- identity ----------------------------------------------------------------
@@ -224,7 +253,7 @@ def test_new_site_has_no_devices_by_name() -> None:
 
 RACK: dict[str, Any] = {"rack": "A-12", "location": "Hall-A", "face": "front"}
 TYPES = [
-    DeviceTypeRecord(50, MODEL, "Cisco", 1.0, True),
+    NEXUS,
     DeviceTypeRecord(51, "BIG", "Cisco", 4.0, True),
     DeviceTypeRecord(52, "HALF", "Cisco", 1.0, False),
     DeviceTypeRecord(53, "PANEL", "Cisco", 0.0, False),
@@ -268,21 +297,16 @@ def test_tall_device_below_reaches_up() -> None:
 
 
 def test_half_depth_devices_share_a_unit_on_opposite_faces() -> None:
-    types = {MODEL: DeviceTypeOverride(is_full_depth=False)}
-    assert rack_check(30, [in_rack(30, type_id=52, face="rear")], types=types).ok
+    half = replace(NEXUS, is_full_depth=False)
+    other = [in_rack(30, type_id=52, face="rear")]
+    assert run_check(make_input(half, position=30, **RACK), netbox(other, TYPES)).ok
     # Ours is full depth (NetBox's type says so): it takes both faces.
-    assert not rack_check(30, [in_rack(30, type_id=52, face="rear")]).ok
+    assert not rack_check(30, other).ok
 
 
-def test_our_height_from_the_device_types_file() -> None:
-    types = {MODEL: DeviceTypeOverride(u_height=2)}
-    report = rack_check(30, [in_rack(31)], types=types)
-    assert "U30 (2U, front)" in report.errors[0]
-
-
-def test_our_height_from_netbox_when_the_file_has_none() -> None:
-    tall = [*TYPES[1:], DeviceTypeRecord(50, MODEL, "Cisco", 3.0, True)]
-    report = run_check(make_input(position=30, **RACK), netbox([in_rack(32)], tall))
+def test_our_height_comes_from_the_netbox_type() -> None:
+    tall = replace(NEXUS, u_height=3.0)
+    report = run_check(make_input(tall, position=30, **RACK), netbox([in_rack(32)], TYPES))
     assert "U30 (3U, front)" in report.errors[0]
 
 
@@ -315,7 +339,7 @@ def test_expected_leaves_out_what_isnt_sent() -> None:
         "status": "active",
         "site": "NYC-DC01",
         "role": "core-switch",
-        "device_type": MODEL,
+        "device_type": NEXUS.model,
         "platform": "Cisco NX-OS 9.3(9)",
     }
 

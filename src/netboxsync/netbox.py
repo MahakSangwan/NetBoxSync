@@ -6,7 +6,8 @@ every reference object first: one that's missing is an error unless the
 device file lists its kind under `create:`. A name that differs from an
 existing object only by case is always an error.
 
-This module never writes to NetBox: all writes go through Diode (D1).
+This module never writes to NetBox: all writes go through Diode (D1), except
+the device type import, which needs the write token (netbox_write, D26, D29).
 """
 
 import os
@@ -72,6 +73,9 @@ class DeviceTypeRecord:
     manufacturer: str | None
     u_height: float
     is_full_depth: bool
+    part_number: str | None = None
+    #: None when NetBox doesn't say.
+    interface_template_count: int | None = None
 
 
 @dataclass(frozen=True)
@@ -105,10 +109,29 @@ class NetBoxReader(Protocol):
         ...
 
     def device_types(
-        self, *, model: str | None = None, type_id: int | None = None
-    ) -> list[DeviceTypeRecord]: ...
+        self, *, part_number: str | None = None, type_id: int | None = None
+    ) -> list[DeviceTypeRecord]:
+        """Device types matching every filter given; `part_number` is exact."""
+        ...
 
     def custom_field(self, name: str) -> CustomFieldRecord | None: ...
+
+
+def api_from_env(token_env: str) -> Any:
+    """A pynetbox API for NETBOX_URL with the token in `token_env`."""
+    url = os.environ.get(NETBOX_URL_ENV)
+    token = os.environ.get(token_env)
+    if not url or not token:
+        raise NetBoxError(f"set {NETBOX_URL_ENV} and {token_env}")
+    api = pynetbox.api(url, token=token)
+    try:
+        ca_file = ca_file_from_env(NETBOX_CA_FILE_ENV)
+    except FileNotFoundError as exc:
+        raise NetBoxError(str(exc)) from exc
+    if ca_file:
+        api.http_session.verify = str(ca_file)
+    warn_if_overridden(NETBOX_CA_FILE_ENV)
+    return api
 
 
 class PynetboxReader:
@@ -124,19 +147,7 @@ class PynetboxReader:
 
     @classmethod
     def from_env(cls) -> PynetboxReader:
-        url = os.environ.get(NETBOX_URL_ENV)
-        token = os.environ.get(NETBOX_TOKEN_ENV)
-        if not url or not token:
-            raise NetBoxError(f"set {NETBOX_URL_ENV} and {NETBOX_TOKEN_ENV}")
-        api = pynetbox.api(url, token=token)
-        try:
-            ca_file = ca_file_from_env(NETBOX_CA_FILE_ENV)
-        except FileNotFoundError as exc:
-            raise NetBoxError(str(exc)) from exc
-        if ca_file:
-            api.http_session.verify = str(ca_file)
-        warn_if_overridden(NETBOX_CA_FILE_ENV)
-        return cls(api)
+        return cls(api_from_env(NETBOX_TOKEN_ENV))
 
     def find(
         self, kind: Creatable, name: str, *, site_id: int | None = None, ignore_case: bool = False
@@ -180,11 +191,11 @@ class PynetboxReader:
         return [_device(dict(r)) for r in records]
 
     def device_types(
-        self, *, model: str | None = None, type_id: int | None = None
+        self, *, part_number: str | None = None, type_id: int | None = None
     ) -> list[DeviceTypeRecord]:
         filters: dict[str, Any] = {}
-        if model is not None:
-            filters["model"] = model
+        if part_number is not None:
+            filters["part_number"] = part_number
         if type_id is not None:
             filters["id"] = type_id
         if not filters:
@@ -264,6 +275,8 @@ def _device_type(data: dict[str, Any]) -> DeviceTypeRecord:
         manufacturer=_nested(data.get("manufacturer")),
         u_height=float(data.get("u_height", 1.0)),
         is_full_depth=bool(data.get("is_full_depth", True)),
+        part_number=data.get("part_number") or None,
+        interface_template_count=data.get("interface_template_count"),
     )
 
 

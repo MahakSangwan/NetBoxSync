@@ -1,0 +1,239 @@
+"""Importing device types from the library into NetBox (D29).
+
+A device gets its interfaces, console ports and bays from its type's
+templates when NetBox creates it, so the type must be imported before the
+device is ingested. Types are found by manufacturer and part number, the same
+way the device check looks them up.
+
+A type NetBox already has is left alone: changing templates doesn't change
+devices that already exist, and NetBox's copy may have been edited on purpose.
+A type whose import fails halfway is deleted again, so a retry starts clean.
+"""
+
+import logging
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+from netboxsync.library import LibraryError, TypeDefinition, TypeSource
+from netboxsync.netbox import NetBoxError, NetBoxReader
+from netboxsync.netbox_write import NetBoxWriter
+
+log = logging.getLogger(__name__)
+
+#: Device type fields copied from a definition. `manufacturer` is looked up.
+DEVICE_TYPE_FIELDS = frozenset(
+    {
+        "model",
+        "slug",
+        "part_number",
+        "u_height",
+        "is_full_depth",
+        "airflow",
+        "weight",
+        "weight_unit",
+        "subdevice_role",
+        "exclude_from_utilization",
+        "description",
+        "comments",
+    }
+)
+
+#: Component kinds imported, in order (power outlets refer to power ports):
+#: library key -> (endpoint, fields copied).
+COMPONENTS: dict[str, tuple[str, frozenset[str]]] = {
+    "console-ports": (
+        "console_port_templates",
+        frozenset({"name", "label", "type", "description"}),
+    ),
+    "console-server-ports": (
+        "console_server_port_templates",
+        frozenset({"name", "label", "type", "description"}),
+    ),
+    "power-ports": (
+        "power_port_templates",
+        frozenset({"name", "label", "type", "maximum_draw", "allocated_draw", "description"}),
+    ),
+    "power-outlets": (
+        "power_outlet_templates",
+        frozenset({"name", "label", "type", "power_port", "feed_leg", "description"}),
+    ),
+    "interfaces": (
+        "interface_templates",
+        frozenset(
+            {
+                "name",
+                "label",
+                "type",
+                "enabled",
+                "mgmt_only",
+                "description",
+                "poe_mode",
+                "poe_type",
+                "rf_role",
+            }
+        ),
+    ),
+    "module-bays": (
+        "module_bay_templates",
+        frozenset({"name", "label", "position", "description"}),
+    ),
+    "device-bays": ("device_bay_templates", frozenset({"name", "label", "description"})),
+}
+
+#: Keys dropped without a warning: images aren't imported, and NetBox 4.6 has
+#: no is_powered or module bay types.
+_IGNORED = frozenset({"manufacturer", "front_image", "rear_image", "is_powered"})
+_IGNORED_COMPONENT_FIELDS = frozenset({"module_bay_types"})
+
+
+@dataclass(frozen=True)
+class PreparedType:
+    definition: TypeDefinition
+    fields: dict[str, Any]
+    #: library key -> template records, in COMPONENTS order.
+    components: dict[str, list[dict[str, Any]]]
+    #: What the import leaves out.
+    dropped: list[str]
+
+    def summary(self) -> str:
+        counts = [f"{len(v)} {k.replace('-', ' ')}" for k, v in self.components.items() if v]
+        return ", ".join(counts) or "no components"
+
+
+def prepare(definition: TypeDefinition) -> PreparedType:
+    data = definition.data
+    fields = {k: v for k, v in data.items() if k in DEVICE_TYPE_FIELDS}
+    dropped = []
+    components: dict[str, list[dict[str, Any]]] = {}
+    for key, value in data.items():
+        if key in DEVICE_TYPE_FIELDS or key in _IGNORED or key in COMPONENTS:
+            continue
+        if isinstance(value, list):
+            dropped.append(f"{len(value)} {key.replace('-', ' ')}")
+        else:
+            dropped.append(f"field {key!r}")
+    for key, (_, allowed) in COMPONENTS.items():
+        records = []
+        unsupported: set[str] = set()
+        for item in data.get(key) or []:
+            records.append({k: v for k, v in item.items() if k in allowed})
+            unsupported |= {
+                k
+                for k in item
+                if k not in allowed and k not in _IGNORED_COMPONENT_FIELDS and not k.startswith("_")
+            }
+        components[key] = records
+        dropped.extend(f"{key} field {k!r}" for k in sorted(unsupported))
+    return PreparedType(definition, fields, components, dropped)
+
+
+@dataclass
+class ImportReport:
+    imported: list[str] = field(default_factory=list)
+    #: Already in NetBox, left alone.
+    skipped: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return not self.errors
+
+
+def slugify(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+
+
+def import_types(
+    wanted: list[tuple[str, str]],
+    source: TypeSource,
+    reader: NetBoxReader,
+    writer: NetBoxWriter | None,
+) -> ImportReport:
+    """Import each (manufacturer, part number) NetBox doesn't have yet.
+
+    With `writer` None nothing is written: the report says what would be.
+    """
+    report = ImportReport()
+    for manufacturer, part_number in sorted(set(wanted)):
+        what = f"{manufacturer} {part_number}"
+        existing = [
+            t
+            for t in reader.device_types(part_number=part_number)
+            if t.manufacturer == manufacturer and t.part_number == part_number
+        ]
+        if len(existing) > 1:
+            report.errors.append(
+                f"{what}: NetBox has {len(existing)} device types with this part number ("
+                + ", ".join(f"#{t.id} {t.model!r}" for t in existing)
+                + "); delete the extra ones"
+            )
+            continue
+        if existing:
+            t = existing[0]
+            report.skipped.append(f"{what}: already in NetBox as #{t.id} {t.model!r}")
+            if t.interface_template_count == 0:
+                report.warnings.append(
+                    f"{what}: NetBox's type #{t.id} {t.model!r} has no interfaces, so its "
+                    "devices won't get any; if Diode created it, delete it (and its "
+                    "devices) and import again"
+                )
+            continue
+        try:
+            prepared = prepare(source.find(manufacturer, part_number))
+        except LibraryError as exc:
+            report.errors.append(str(exc))
+            continue
+        if prepared.dropped:
+            report.warnings.append(
+                f"{what}: not imported from {prepared.definition.source}: "
+                + ", ".join(prepared.dropped)
+            )
+        line = (
+            f"{what}: {prepared.fields['model']!r} from {prepared.definition.source} "
+            f"({prepared.summary()})"
+        )
+        if writer is None:
+            report.imported.append(line)
+            continue
+        try:
+            _write(prepared, writer)
+        except NetBoxError as exc:
+            report.errors.append(f"{what}: {exc}")
+            continue
+        report.imported.append(line)
+    return report
+
+
+def _write(prepared: PreparedType, writer: NetBoxWriter) -> None:
+    manufacturer = prepared.definition.manufacturer
+    manufacturer_id = writer.manufacturer_id(manufacturer)
+    if manufacturer_id is None:
+        manufacturer_id = writer.create_manufacturer(manufacturer, slugify(manufacturer))
+        log.info("created manufacturer %r", manufacturer)
+    type_id = writer.create_device_type({**prepared.fields, "manufacturer": manufacturer_id})
+    try:
+        power_ports: dict[str, int] = {}
+        for key, (endpoint, _) in COMPONENTS.items():
+            records = [{**r, "device_type": type_id} for r in prepared.components[key]]
+            if key == "power-outlets":
+                records = [_link_power_port(r, power_ports) for r in records]
+            if not records:
+                continue
+            created = writer.create_templates(endpoint, records)
+            if key == "power-ports":
+                power_ports = created
+    except Exception:
+        log.warning("removing the half-imported device type #%d", type_id)
+        writer.delete_device_type(type_id)
+        raise
+
+
+def _link_power_port(record: dict[str, Any], power_ports: dict[str, int]) -> dict[str, Any]:
+    name = record.get("power_port")
+    if name is None:
+        return record
+    if name not in power_ports:
+        raise NetBoxError(f"power outlet {record['name']!r} refers to unknown power port {name!r}")
+    return {**record, "power_port": power_ports[name]}

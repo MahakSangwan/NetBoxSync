@@ -9,7 +9,6 @@ from netboxsync.config import (
     Creatable,
     DeviceStatus,
     load_device_file,
-    load_device_types_file,
 )
 from tests.conftest import device_file
 
@@ -101,29 +100,6 @@ def test_credentials_take_passphrase_from_env_only(monkeypatch: pytest.MonkeyPat
 def test_passphrase_is_not_a_device_file_key() -> None:
     with pytest.raises(ValueError, match="key_passphrase"):
         device_file(key_passphrase="x")
-
-
-def test_device_types_file(write_yaml: Callable[..., Path]) -> None:
-    path = write_yaml(
-        "device_types:\n"
-        "  N9K-C93180YC-EX: {u_height: 1, airflow: front-to-rear, is_full_depth: true}\n"
-        "  WS-C3850-24T: {u_height: 1.5}\n",
-        "device_types.yaml",
-    )
-    types = load_device_types_file(path).device_types
-    assert types["N9K-C93180YC-EX"].airflow == "front-to-rear"
-    assert types["WS-C3850-24T"].u_height == 1.5
-    assert types["WS-C3850-24T"].airflow is None
-
-
-def test_empty_device_types_file(write_yaml: Callable[..., Path]) -> None:
-    assert load_device_types_file(write_yaml("", "t.yaml")).device_types == {}
-
-
-@pytest.mark.parametrize("entry", ["{airflow: front-to-back}", "{u_height: 1.2}", "{height: 1}"])
-def test_invalid_device_types(write_yaml: Callable[..., Path], entry: str) -> None:
-    with pytest.raises(ConfigError):
-        load_device_types_file(write_yaml(f"device_types:\n  X: {entry}\n", "t.yaml"))
 
 
 def test_role_is_required(write_yaml: Callable[[str], Path]) -> None:
