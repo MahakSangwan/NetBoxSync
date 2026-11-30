@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from typing import Any
 
 import pytest
@@ -10,6 +11,7 @@ from netboxsync.netbox import (
     DeviceRecord,
     DeviceTypeRecord,
     InterfaceRecord,
+    IPAddressRecord,
     Ref,
     check_device_file,
 )
@@ -28,6 +30,7 @@ class FakeNetBox:
         custom_fields: list[CustomFieldRecord] | None = None,
         templates: dict[int, dict[str, str]] | None = None,
         interfaces: dict[int, list[InterfaceRecord]] | None = None,
+        ip_addresses: list[IPAddressRecord] | None = None,
     ) -> None:
         self.objects = objects
         self.device_list = devices or []
@@ -37,6 +40,7 @@ class FakeNetBox:
         self.templates = templates or {}
         #: device id -> interfaces
         self.interface_list = interfaces or {}
+        self.ip_list = ip_addresses or []
 
     def find(
         self, kind: Creatable, name: str, *, site_id: int | None = None, ignore_case: bool = False
@@ -88,6 +92,16 @@ class FakeNetBox:
 
     def interfaces(self, device_id: int) -> list[InterfaceRecord]:
         return list(self.interface_list.get(device_id, []))
+
+    def ip_addresses(
+        self, *, addresses: Sequence[str] | None = None, device_id: int | None = None
+    ) -> list[IPAddressRecord]:
+        return [
+            r
+            for r in self.ip_list
+            if (addresses is None or r.address.split("/")[0] in addresses)
+            and (device_id is None or r.device_id == device_id)
+        ]
 
 
 #: The type of the conftest device, as import-types leaves it in NetBox.

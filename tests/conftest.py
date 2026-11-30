@@ -34,6 +34,7 @@ def nxos_interfaces() -> list[NXOSInterface]:
             duplex="full",
         ),
         NXOSInterface(name="Ethernet1/1", description="uplink", enabled=False, oper_up=False),
+        NXOSInterface(name="Vlan10", enabled=True, oper_up=True),
     ]
 
 

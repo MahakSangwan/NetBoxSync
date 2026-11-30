@@ -11,8 +11,9 @@ the device type import, which needs the write token (netbox_write, D26, D29).
 """
 
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, Protocol
 
 import pynetbox
@@ -27,6 +28,8 @@ NETBOX_CA_FILE_ENV = "NETBOX_CA_FILE"
 #: Unique custom field on devices holding the chassis serial: how Diode finds
 #: a device again after its hostname changes (D18). Created in NetBox by hand.
 CHASSIS_SERIAL_FIELD = "chassis_serial"
+#: Host addresses looked up per request.
+ADDRESS_BATCH = 50
 
 
 class NetBoxError(Exception):
@@ -64,6 +67,9 @@ class DeviceRecord:
     device_type_id: int | None
     device_type: str | None
     platform: str | None
+    #: Addresses with their mask, e.g. "10.0.0.5/24".
+    primary_ip4: str | None = None
+    primary_ip6: str | None = None
 
 
 @dataclass(frozen=True)
@@ -92,6 +98,20 @@ class InterfaceRecord:
     parent: str | None
     #: The LAG (port-channel) it's a member of.
     lag: str | None = None
+
+
+@dataclass(frozen=True)
+class IPAddressRecord:
+    id: int
+    #: With its mask, e.g. "10.0.0.5/24".
+    address: str
+    #: VRF name; None is the global table.
+    vrf: str | None
+    role: str | None
+    #: The device and interface it's assigned to, if it's on a device interface.
+    device_id: int | None
+    device: str | None
+    interface: str | None
 
 
 @dataclass(frozen=True)
@@ -138,6 +158,12 @@ class NetBoxReader(Protocol):
 
     def interfaces(self, device_id: int) -> list[InterfaceRecord]:
         """A device's interfaces."""
+        ...
+
+    def ip_addresses(
+        self, *, addresses: Sequence[str] | None = None, device_id: int | None = None
+    ) -> list[IPAddressRecord]:
+        """IP addresses with any of these host addresses (any mask, any VRF), or on a device."""
         ...
 
 
@@ -256,6 +282,30 @@ class PynetboxReader:
         )
         return [_interface(dict(r)) for r in records]
 
+    def ip_addresses(
+        self, *, addresses: Sequence[str] | None = None, device_id: int | None = None
+    ) -> list[IPAddressRecord]:
+        if device_id is not None:
+            if addresses is not None:
+                raise ValueError("ip_addresses() takes addresses or device_id, not both")
+            records = self._list(
+                "IP addresses",
+                lambda: self._api.ipam.ip_addresses.filter(device_id=device_id),
+            )
+            return [_ip_address(dict(r)) for r in records]
+        if addresses is None:
+            raise ValueError("ip_addresses() needs addresses or device_id")
+        found: list[IPAddressRecord] = []
+        hosts = list(dict.fromkeys(addresses))
+        # Several per request, but few enough to keep the URL short.
+        for start in range(0, len(hosts), ADDRESS_BATCH):
+            batch = hosts[start : start + ADDRESS_BATCH]
+            records = self._list(
+                "IP addresses", partial(self._api.ipam.ip_addresses.filter, address=batch)
+            )
+            found.extend(_ip_address(dict(r)) for r in records)
+        return found
+
     @staticmethod
     def _list(what: str, query: Callable[[], Any]) -> list[Any]:
         try:
@@ -303,6 +353,25 @@ def _device(data: dict[str, Any]) -> DeviceRecord:
         device_type_id=_nested(data.get("device_type"), "id"),
         device_type=_nested(data.get("device_type"), "model"),
         platform=_nested(data.get("platform")),
+        primary_ip4=_nested(data.get("primary_ip4"), "address"),
+        primary_ip6=_nested(data.get("primary_ip6"), "address"),
+    )
+
+
+def _ip_address(data: dict[str, Any]) -> IPAddressRecord:
+    assigned = data.get("assigned_object")
+    on_interface = data.get("assigned_object_type") == "dcim.interface" and isinstance(
+        assigned, dict
+    )
+    device = assigned.get("device") if on_interface and assigned else None
+    return IPAddressRecord(
+        id=data["id"],
+        address=data["address"],
+        vrf=_nested(data.get("vrf")),
+        role=_value(data.get("role")) or None,
+        device_id=_nested(device, "id"),
+        device=_nested(device),
+        interface=assigned.get("name") if on_interface and assigned else None,
     )
 
 

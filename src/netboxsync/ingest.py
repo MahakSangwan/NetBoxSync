@@ -11,7 +11,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from netboxsync import devices, interfaces
+from netboxsync import addresses, devices, interfaces
 from netboxsync.config import DeviceFile
 from netboxsync.inputs import FEXType, IngestInput, InterfaceView
 from netboxsync.netbox import CheckReport, NetBoxReader
@@ -42,10 +42,24 @@ def _verify_interfaces(inp: IngestInput, reader: NetBoxReader, timeout: float) -
     return interfaces.verify(inp, reader, timeout=timeout)
 
 
+def _verify_addresses(inp: IngestInput, reader: NetBoxReader, timeout: float) -> list[str]:
+    return addresses.verify(inp, reader, timeout=timeout)
+
+
+def _verify_primary(inp: IngestInput, reader: NetBoxReader, timeout: float) -> list[str]:
+    return addresses.verify_primary(inp, reader, timeout=timeout)
+
+
+def _checked_with_addresses(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
+    """The primary IP is checked with the addresses (it needs the same list)."""
+
+
 #: In ingest order: later slices refer to objects earlier ones created.
 SLICES: list[Slice] = [
     Slice("devices", devices.build, devices.check, _verify_device),
     Slice("interfaces", interfaces.build, interfaces.check, _verify_interfaces),
+    Slice("IP addresses", addresses.build, addresses.check, _verify_addresses),
+    Slice("primary IP", addresses.build_primary, _checked_with_addresses, _verify_primary),
 ]
 
 
