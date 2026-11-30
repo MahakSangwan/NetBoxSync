@@ -57,7 +57,7 @@ class Planned:
     mtu: int | None
     description: str
     parent: str | None
-    #: Why it gets its type: "existing", "logical", "sub-interface", "fex", "unknown".
+    #: Why it gets its type: "template", "logical", "sub-interface", "fex", "unknown".
     origin: str
 
 
@@ -75,7 +75,7 @@ def plan(inp: IngestInput) -> list[Planned]:
     if not collected(inp):
         return []
     view = inp.interface_view
-    existing = view.existing if view else {}
+    templates = view.templates if view else {}
     fex_ports = {name: t for fex in (view.fexes if view else ()) for name, t in fex.ports.items()}
     reported = [i for i in inp.snapshot.get("interfaces") if not _SKIPPED.match(i.name)]
 
@@ -90,9 +90,9 @@ def plan(inp: IngestInput) -> list[Planned]:
 
     planned = []
     for iface in reported:
-        if view is None or iface.name in existing:
+        if view is None or iface.name in templates:
             # Without NetBox's view (--no-check dry run), nothing is assumed missing.
-            type_, origin = None, "existing"
+            type_, origin = None, "template"
         else:
             type_, origin = kind(iface.name)
         planned.append(
@@ -179,14 +179,21 @@ def check(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
             f"will be created as {OTHER!r}: {_names(unknown_outside_fexes)}"
         )
     reported = {p.name for p in planned}
-    absent = sorted(n for n in view.existing if n not in reported)
+    absent = sorted(n for n in {**view.templates, **view.current} if n not in reported)
     if absent:
         report.warnings.append(
             f"{len(absent)} interface(s) in NetBox (or {type_name!r}'s templates) aren't on "
             f"the device: {_names(absent)}. A name the library spells differently from the "
             "device gives two interfaces; fix it with --local-types"
         )
-    created = Counter(p.type for p in planned if p.type is not None)
+    retyped = [
+        f"{p.name} {view.current[p.name]} -> {p.type}"
+        for p in planned
+        if p.type is not None and p.name in view.current and view.current[p.name] != p.type
+    ]
+    if retyped:
+        report.updates.append(f"{len(retyped)} interface type(s): {_names(retyped)}")
+    created = Counter(p.type for p in planned if p.type is not None and p.name not in view.current)
     if created:
         report.creates.append(
             f"{sum(created.values())} interfaces ("

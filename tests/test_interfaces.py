@@ -99,7 +99,8 @@ def run_check(inp: IngestInput) -> CheckReport:
 def test_view_has_the_templates_and_the_fex_ports() -> None:
     view = resolved().interface_view
     assert view is not None
-    assert dict(view.existing) == TEMPLATES
+    assert dict(view.templates) == TEMPLATES
+    assert dict(view.current) == {}
     assert view.fexes == (
         FEXType(
             105,
@@ -115,7 +116,7 @@ def test_view_of_an_existing_device_adds_its_interfaces() -> None:
     reader = netbox(devices=[record()], interfaces={100: [added]})
     view = resolved(reader=reader).interface_view
     assert view is not None
-    assert view.existing["Ethernet1/49/1"] == "other"
+    assert dict(view.current) == {"Ethernet1/49/1": "other"}
 
 
 def test_fex_without_a_type() -> None:
@@ -130,7 +131,7 @@ def test_fex_without_a_type() -> None:
 def test_template_interfaces_keep_their_type() -> None:
     p = planned()
     assert p["Ethernet1/1"] == interfaces.Planned(
-        "Ethernet1/1", None, True, 9216, "uplink", None, "existing"
+        "Ethernet1/1", None, True, 9216, "uplink", None, "template"
     )
     assert p["Ethernet1/2"].enabled is False
     assert p["Ethernet1/2"].description == ""  # the device has none: cleared (D27)
@@ -279,3 +280,27 @@ def test_verify_missing_interface() -> None:
     inp = resolved()
     problems = interfaces.verify(inp, netbox(devices=[record()]), timeout=0)
     assert "interface 'mgmt0' is missing" in problems
+
+
+def test_a_fex_port_created_as_other_gets_its_type_once_the_fex_type_is_there() -> None:
+    # First ingest: the FEX type wasn't imported yet, so its ports became `other`.
+    earlier = [
+        InterfaceRecord(1, "Ethernet105/1/1", "other", True, None, "", None),
+        InterfaceRecord(2, "Ethernet105/1/2", "other", True, None, "", None),
+    ]
+    inp = resolved(reader=netbox(devices=[record()], interfaces={100: earlier}))
+    p = {x.name: x for x in interfaces.plan(inp)}
+    assert p["Ethernet105/1/1"].type == "1000base-t"
+    report = CheckReport()
+    interfaces.check(inp, netbox(), report)
+    assert report.updates[0] == (
+        "2 interface type(s): Ethernet105/1/1 other -> 1000base-t, "
+        "Ethernet105/1/2 other -> 1000base-t"
+    )
+    assert report.creates == ["8 interfaces (1 lag, 2 other, 5 virtual)"]
+
+
+def test_a_template_interface_keeps_a_type_changed_in_netbox() -> None:
+    edited = [InterfaceRecord(1, "Ethernet1/1", "10gbase-x-sfpp", True, None, "", None)]
+    inp = resolved(reader=netbox(devices=[record()], interfaces={100: edited}))
+    assert {x.name: x for x in interfaces.plan(inp)}["Ethernet1/1"].type is None

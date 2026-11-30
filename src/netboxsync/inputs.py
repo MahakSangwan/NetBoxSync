@@ -27,13 +27,15 @@ class FEXType:
 class InterfaceView:
     """The interfaces NetBox has, or will have, before slice 2 runs (D30).
 
-    A new device gets its type's templates; an existing one has those and
-    whatever was added since. Interfaces named here keep NetBox's type; slice 2
-    sets the type only on the ones it creates.
+    Template interfaces keep NetBox's type. Every other interface is slice 2's
+    own, so its type is worked out again on each run: a FEX port created as
+    `other` before its FEX type was imported gets the real type later.
     """
 
-    #: name -> type
-    existing: Mapping[str, str | None] = field(default_factory=dict)
+    #: The device type's interface templates: name -> type.
+    templates: Mapping[str, str] = field(default_factory=dict)
+    #: The device's interfaces in NetBox now (empty for a new device): name -> type.
+    current: Mapping[str, str | None] = field(default_factory=dict)
     fexes: tuple[FEXType, ...] = ()
 
 

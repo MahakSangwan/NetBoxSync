@@ -65,12 +65,9 @@ def resolve(
     found = devices.netbox_device_types(inp, reader)
     device_type = found[0] if len(found) == 1 else None
 
-    existing: dict[str, str | None] = {}
-    if device_type is not None:
-        existing.update(reader.interface_templates(device_type.id))
+    templates = reader.interface_templates(device_type.id) if device_type is not None else {}
     device = reader.devices(chassis_serial=inp.facts.serial_number)
-    if len(device) == 1:
-        existing.update({i.name: i.type for i in reader.interfaces(device[0].id)})
+    current = {i.name: i.type for i in reader.interfaces(device[0].id)} if len(device) == 1 else {}
 
     fexes = []
     if snapshot.status("fexes") is GetterStatus.OK:
@@ -89,5 +86,5 @@ def resolve(
                 if (name := interfaces.fex_template_name(template, fex.fex_id))
             }
             fexes.append(FEXType(fex.fex_id, fex.model, found=True, ports=ports))
-    view = InterfaceView(existing=existing, fexes=tuple(fexes))
+    view = InterfaceView(templates=templates, current=current, fexes=tuple(fexes))
     return IngestInput(device_file, snapshot, device_type, view)
