@@ -3,7 +3,7 @@
 from dataclasses import replace
 from typing import Any
 
-from netsdk.cisco.nxos import NXOSFEX, NXOSInterface
+from netsdk.cisco.nxos import NXOSFEX, NXOSInterface, NXOSPortChannel, NXOSPortChannelMember
 
 from netboxsync import ingest, interfaces
 from netboxsync.inputs import FEXType, IngestInput
@@ -55,10 +55,35 @@ def fex(fex_id: int = 105, model: str | None = "N2K-C2248TP-1GE") -> NXOSFEX:
     return NXOSFEX(fex_id=fex_id, model=model, online=True, state="Online")
 
 
+def port_channel(name: str = "port-channel10", *members: str) -> NXOSPortChannel:
+    return NXOSPortChannel(
+        name=name,
+        oper_up=True,
+        group=int(name.removeprefix("port-channel")),
+        status="SU",
+        members=tuple(
+            # Ethernet1/2 is suspended: still a member, as configured.
+            NXOSPortChannelMember(interface=m, bundled=m != "Ethernet1/2", status="P")
+            for m in members or ("Ethernet1/1", "Ethernet1/2")
+        ),
+    )
+
+
 def snapshot(
-    ifaces: list[NXOSInterface] | None = None, fexes: list[NXOSFEX] | None = None
+    ifaces: list[NXOSInterface] | None = None,
+    fexes: list[NXOSFEX] | None = None,
+    channels: list[NXOSPortChannel] | None = None,
+    **extra: GetterResult,
 ) -> Snapshot:
     getters = {
+        "port_channels": GetterResult(
+            status=GetterStatus.OK,
+            data=dump_result(
+                "cisco-nxos",
+                "port_channels",
+                channels if channels is not None else [port_channel()],
+            ),
+        ),
         "interfaces": GetterResult(
             status=GetterStatus.OK,
             data=dump_result("cisco-nxos", "interfaces", ifaces or DEVICE_INTERFACES),
@@ -67,6 +92,7 @@ def snapshot(
             status=GetterStatus.OK, data=dump_result("cisco-nxos", "fexes", fexes or [fex()])
         ),
     }
+    getters.update(extra)
     return make_snapshot(**getters)
 
 
@@ -131,7 +157,7 @@ def test_fex_without_a_type() -> None:
 def test_template_interfaces_keep_their_type() -> None:
     p = planned()
     assert p["Ethernet1/1"] == interfaces.Planned(
-        "Ethernet1/1", None, True, 9216, "uplink", None, "template"
+        "Ethernet1/1", None, True, 9216, "uplink", None, "template", lag="port-channel10"
     )
     assert p["Ethernet1/2"].enabled is False
     assert p["Ethernet1/2"].description == ""  # the device has none: cleared (D27)
@@ -210,7 +236,10 @@ def test_check_reports_what_is_created_and_what_is_odd() -> None:
     report = run_check(resolved())
     assert report.ok
     assert report.creates == ["10 interfaces (2 1000base-t, 1 lag, 2 other, 5 virtual)"]
-    assert report.updates == ["3 interfaces from the device type (enabled, MTU, description)"]
+    assert report.updates == [
+        "3 interfaces from the device type (enabled, MTU, description)",
+        "2 LAG member(s): port-channel10: Ethernet1/1, Ethernet1/2",
+    ]
     assert report.warnings == [
         "2 interface(s) aren't in 'Nexus 93180YC-EX''s templates and will be created as "
         "'other': Ethernet1/49/1, Ethernet105/1/48"
@@ -257,6 +286,7 @@ def applied(inp: IngestInput, **changes: Any) -> FakeNetBox:
             p.mtu,
             p.description,
             p.parent,
+            p.lag,
         )
         for n, p in enumerate(interfaces.plan(inp))
     ]
@@ -304,3 +334,61 @@ def test_a_template_interface_keeps_a_type_changed_in_netbox() -> None:
     edited = [InterfaceRecord(1, "Ethernet1/1", "10gbase-x-sfpp", True, None, "", None)]
     inp = resolved(reader=netbox(devices=[record()], interfaces={100: edited}))
     assert {x.name: x for x in interfaces.plan(inp)}["Ethernet1/1"].type is None
+
+
+# -- LAGs (slice 3) ------------------------------------------------------------
+
+
+def test_members_get_their_port_channel_bundled_or_not() -> None:
+    p = planned()
+    assert p["Ethernet1/1"].lag == "port-channel10"
+    assert p["Ethernet1/2"].lag == "port-channel10"  # suspended, but configured
+    assert p["Ethernet1/49/1"].lag is None
+
+
+def test_member_entity_refers_to_the_port_channel() -> None:
+    entities = {e.interface.name: e.interface for e in interfaces.build(resolved())}
+    lag = entities["Ethernet1/1"].lag
+    assert (lag.name, lag.type, lag.device.name) == ("port-channel10", "lag", "sw1.example.net")
+    assert not entities["Vlan10"].HasField("lag")
+
+
+def test_a_member_that_left_is_cleared() -> None:
+    was = [InterfaceRecord(1, "Ethernet1/49/1", "other", True, None, "", None, "port-channel10")]
+    inp = resolved(reader=netbox(devices=[record()], interfaces={100: was}))
+    p = {x.name: x for x in interfaces.plan(inp)}
+    assert p["Ethernet1/49/1"].clear_lag
+    entities = {e.interface.name: e.interface for e in interfaces.build(inp)}
+    cleared = entities["Ethernet1/49/1"]
+    assert cleared.HasField("lag")
+    assert cleared.lag.name == ""  # an empty reference: Diode clears the field
+    report = run_check(inp)
+    assert "1 interface(s) leave their LAG: Ethernet1/49/1" in report.updates
+
+
+def test_membership_is_left_alone_when_port_channels_failed() -> None:
+    was = [InterfaceRecord(1, "Ethernet1/49/1", "other", True, None, "", None, "port-channel10")]
+    failed = GetterResult(status=GetterStatus.ERROR, error_type="X", error="boom")
+    inp = resolved(
+        snapshot(port_channels=failed), netbox(devices=[record()], interfaces={100: was})
+    )
+    assert all(p.lag is None and not p.clear_lag for p in interfaces.plan(inp))
+    assert "port-channels weren't collected (error); LAG membership isn't changed" in (
+        run_check(inp).warnings
+    )
+
+
+def test_members_the_device_did_not_report() -> None:
+    inp = resolved(snapshot(channels=[port_channel("port-channel20", "Ethernet1/9")]))
+    warnings = run_check(inp).warnings
+    assert (
+        "port-channel(s) not among the device's interfaces, created from the member "
+        "reference: port-channel20" in warnings
+    )
+    assert "LAG member(s) not among the device's interfaces, skipped: Ethernet1/9" in warnings
+
+
+def test_verify_reads_lag_back() -> None:
+    inp = resolved()
+    problems = interfaces.verify(inp, applied(inp, lag=None), timeout=0)
+    assert problems == ["interface 'Ethernet1/1' lag is None, expected 'port-channel10'"]

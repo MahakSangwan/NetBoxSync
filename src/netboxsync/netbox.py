@@ -90,6 +90,8 @@ class InterfaceRecord:
     description: str
     #: The parent interface's name (sub-interfaces).
     parent: str | None
+    #: The LAG (port-channel) it's a member of.
+    lag: str | None = None
 
 
 @dataclass(frozen=True)
@@ -313,6 +315,7 @@ def _interface(data: dict[str, Any]) -> InterfaceRecord:
         mtu=data.get("mtu"),
         description=data.get("description") or "",
         parent=_nested(data.get("parent")),
+        lag=_nested(data.get("lag")),
     )
 
 

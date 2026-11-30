@@ -67,7 +67,9 @@ def resolve(
 
     templates = reader.interface_templates(device_type.id) if device_type is not None else {}
     device = reader.devices(chassis_serial=inp.facts.serial_number)
-    current = {i.name: i.type for i in reader.interfaces(device[0].id)} if len(device) == 1 else {}
+    present = reader.interfaces(device[0].id) if len(device) == 1 else []
+    current = {i.name: i.type for i in present}
+    current_lags = {i.name: i.lag for i in present if i.lag}
 
     fexes = []
     if snapshot.status("fexes") is GetterStatus.OK:
@@ -86,5 +88,7 @@ def resolve(
                 if (name := interfaces.fex_template_name(template, fex.fex_id))
             }
             fexes.append(FEXType(fex.fex_id, fex.model, found=True, ports=ports))
-    view = InterfaceView(templates=templates, current=current, fexes=tuple(fexes))
+    view = InterfaceView(
+        templates=templates, current=current, current_lags=current_lags, fexes=tuple(fexes)
+    )
     return IngestInput(device_file, snapshot, device_type, view)

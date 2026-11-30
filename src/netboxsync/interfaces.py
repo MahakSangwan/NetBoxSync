@@ -13,9 +13,14 @@ reports is created:
 - any other physical port the template lacks (network-module uplinks, line
   cards, breakouts) as `other`, listed by `check`; the modules slice fixes them.
 
+LAG membership (slice 3, D31) goes in the same requests: each member gets
+its port-channel as `lag`, bundled or not (whether a member is bundled right
+now is operational, D25). A member that left its port-channel has `lag`
+cleared. Only NX-OS reports port-channels; on IOS membership isn't touched.
+
 Not sent: speed and duplex (negotiated, operational: D25), MAC addresses,
-LAG membership (slice 3), VRFs and IPs (slice 4), switchport mode and VLANs
-(slice 5). Descriptions follow the device, an empty one included (D27).
+VRFs and IPs (slice 4), switchport mode and VLANs (slice 5). Descriptions
+follow the device, an empty one included (D27).
 """
 
 import logging
@@ -26,6 +31,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from netboxlabs.diode.sdk.diode.v1 import ingester_pb2 as pb
 from netboxlabs.diode.sdk.ingester import Device, Entity, Interface, Site
 
 from netboxsync.diode import TAG
@@ -59,6 +65,10 @@ class Planned:
     parent: str | None
     #: Why it gets its type: "template", "logical", "sub-interface", "fex", "unknown".
     origin: str
+    #: The port-channel it's a member of. None: not a member, or unknown.
+    lag: str | None = None
+    #: In a LAG in NetBox, but no longer on the device: `lag` is cleared.
+    clear_lag: bool = False
 
 
 def fex_template_name(template: str, fex_id: int) -> str | None:
@@ -71,6 +81,18 @@ def collected(inp: IngestInput) -> bool:
     return inp.snapshot.status("interfaces") is GetterStatus.OK
 
 
+def lags_collected(inp: IngestInput) -> bool:
+    """Port-channels were collected: membership can be set and cleared."""
+    return inp.snapshot.status("port_channels") is GetterStatus.OK
+
+
+def lag_members(inp: IngestInput) -> dict[str, str]:
+    """Member interface -> port-channel, from the device; empty when not collected."""
+    if not lags_collected(inp):
+        return {}
+    return {m.interface: pc.name for pc in inp.snapshot.get("port_channels") for m in pc.members}
+
+
 def plan(inp: IngestInput) -> list[Planned]:
     if not collected(inp):
         return []
@@ -78,6 +100,8 @@ def plan(inp: IngestInput) -> list[Planned]:
     templates = view.templates if view else {}
     fex_ports = {name: t for fex in (view.fexes if view else ()) for name, t in fex.ports.items()}
     reported = [i for i in inp.snapshot.get("interfaces") if not _SKIPPED.match(i.name)]
+    members = lag_members(inp)
+    in_netbox = view.current_lags if view and lags_collected(inp) else {}
 
     def kind(name: str) -> tuple[str | None, str]:
         if "." in name:
@@ -104,6 +128,8 @@ def plan(inp: IngestInput) -> list[Planned]:
                 description=iface.description or "",
                 parent=iface.name.split(".", 1)[0] if "." in iface.name else None,
                 origin=origin,
+                lag=members.get(iface.name),
+                clear_lag=iface.name in in_netbox and iface.name not in members,
             )
         )
     return planned
@@ -122,6 +148,12 @@ def build(inp: IngestInput) -> list[Any]:
         # order Diode applies them in doesn't matter (D22).
         return Interface(name=name, device=device(), type=types.get(name) or None)
 
+    def lag(p: Planned) -> Any:
+        if p.lag is not None:
+            return Interface(name=p.lag, device=device(), type=LAG)
+        # An empty reference tells Diode to clear the field.
+        return pb.Interface() if p.clear_lag else None
+
     return [
         Entity(
             interface=Interface(
@@ -132,6 +164,7 @@ def build(inp: IngestInput) -> list[Any]:
                 mtu=p.mtu,
                 description=p.description,
                 parent=parent(p.parent) if p.parent else None,
+                lag=lag(p),
                 tags=[TAG],
             )
         )
@@ -203,6 +236,46 @@ def check(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
     kept = sum(1 for p in planned if p.type is None)
     if kept:
         report.updates.append(f"{kept} interfaces from the device type (enabled, MTU, description)")
+    _check_lags(inp, planned, report)
+
+
+def _check_lags(inp: IngestInput, planned: list[Planned], report: CheckReport) -> None:
+    status = inp.snapshot.status("port_channels")
+    if "port_channels" not in inp.driver.getters:
+        return  # IOS: no port-channel getter; membership isn't touched (D31)
+    if status is not GetterStatus.OK:
+        report.warnings.append(
+            f"port-channels weren't collected ({status.value if status else 'missing'}); "
+            "LAG membership isn't changed"
+        )
+        return
+    names = {p.name for p in planned}
+    channels = inp.snapshot.get("port_channels")
+    missing_channels = sorted(pc.name for pc in channels if pc.name not in names)
+    if missing_channels:
+        report.warnings.append(
+            f"port-channel(s) not among the device's interfaces, created from the member "
+            f"reference: {_names(missing_channels)}"
+        )
+    missing_members = sorted(
+        m.interface for pc in channels for m in pc.members if m.interface not in names
+    )
+    if missing_members:
+        report.warnings.append(
+            f"LAG member(s) not among the device's interfaces, skipped: {_names(missing_members)}"
+        )
+    joined = [p for p in planned if p.lag is not None]
+    if joined:
+        by_lag: dict[str, list[str]] = {}
+        for p in joined:
+            by_lag.setdefault(p.lag or "", []).append(p.name)
+        report.updates.append(
+            f"{len(joined)} LAG member(s): "
+            + "; ".join(f"{lag}: {', '.join(m)}" for lag, m in sorted(by_lag.items()))
+        )
+    left = [p.name for p in planned if p.clear_lag]
+    if left:
+        report.updates.append(f"{len(left)} interface(s) leave their LAG: {_names(left)}")
 
 
 def _fex_id(name: str) -> int | None:
@@ -228,6 +301,8 @@ def _differences(planned: list[Planned], found: list[InterfaceRecord]) -> list[s
             expected["type"] = p.type
         if p.parent is not None:
             expected["parent"] = p.parent
+        if p.lag is not None or p.clear_lag:
+            expected["lag"] = p.lag
         for key, want in expected.items():
             if getattr(i, key) != want:
                 problems.append(

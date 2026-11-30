@@ -225,6 +225,7 @@ class Applying(RecordingIngester):
                         mtu=i.mtu if i.HasField("mtu") else None,
                         description=i.description,
                         parent=i.parent.name if i.HasField("parent") else None,
+                        lag=i.lag.name or None if i.HasField("lag") else None,
                     )
                 )
         return super().ingest(entities, metadata=metadata)

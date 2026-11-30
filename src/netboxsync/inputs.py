@@ -36,6 +36,8 @@ class InterfaceView:
     templates: Mapping[str, str] = field(default_factory=dict)
     #: The device's interfaces in NetBox now (empty for a new device): name -> type.
     current: Mapping[str, str | None] = field(default_factory=dict)
+    #: Of those, the LAG members: name -> port-channel.
+    current_lags: Mapping[str, str] = field(default_factory=dict)
     fexes: tuple[FEXType, ...] = ()
 
 
