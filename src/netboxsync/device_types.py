@@ -204,6 +204,8 @@ def import_types(
         except LibraryError as exc:
             report.errors.append(f"{exc}{who}")
             continue
+        if prepared.definition.note:
+            report.warnings.append(f"{what}: {prepared.definition.note}{who}")
         if prepared.dropped:
             report.warnings.append(
                 f"{what}: not imported from {prepared.definition.source}: "

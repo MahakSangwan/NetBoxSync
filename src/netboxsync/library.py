@@ -5,14 +5,20 @@ the fly at a pinned commit, or at the head of master when none is given. Only
 the manufacturer folders that are needed are downloaded, and each one is cached
 by commit, so a pinned commit is downloaded once.
 
-Files are indexed by their `part_number` field, never by file name: about a
-quarter of the Cisco files are named something else ("1720.yaml" holds
-CISCO1720). The part number is what a device reports as its model.
+A type is found by the PID the device reports, matched against each file's
+`part_number` field: about a quarter of the Cisco files are named something
+else ("1720.yaml" holds CISCO1720). When no part number matches, a library
+file whose name or `model` is exactly the PID is used instead, with its part
+number set to the PID (and a warning): the library isn't consistent, e.g.
+N2K-C2348TQ-10GE.yaml has part_number N2K-C2348TQ while the FEX reports
+N2K-C2348TQ-10GE. NetBox then holds the PID the device reports, so the
+part-number lookup in `check` and `ingest` stays exact.
 
 Local files (`--local-types`) use the library's format and take precedence,
 for models the library lacks or gets wrong.
 """
 
+import difflib
 import json
 import logging
 import os
@@ -85,6 +91,10 @@ class TypeDefinition:
     #: Where it came from, for messages: "library@1a2b3c4 Cisco/1720.yaml" or a path.
     source: str
     data: dict[str, Any]
+    #: The file name without its extension.
+    stem: str = ""
+    #: Set when the file was found by name or model, not part number: what changed.
+    note: str | None = None
 
     @property
     def manufacturer(self) -> str:
@@ -198,7 +208,7 @@ class Library:
         if not isinstance(data, dict) or not data.get("manufacturer") or not data.get("model"):
             log.warning("device type library: skipping %s: not a device type", source)
             return None
-        return TypeDefinition(source, data)
+        return TypeDefinition(source, data, path.stem)
 
 
 def _json(body: bytes, url: str) -> dict[str, Any]:
@@ -233,7 +243,7 @@ def load_local_types(directory: Path) -> list[TypeDefinition]:
         missing = [k for k in LOCAL_REQUIRED if not data.get(k)]
         if missing:
             raise ConfigError(f"{path}: missing {', '.join(missing)}")
-        found.append(TypeDefinition(str(path), data))
+        found.append(TypeDefinition(str(path), data, path.stem))
     return found
 
 
@@ -245,23 +255,56 @@ class TypeSource:
         self.local = list(local)
 
     def find(self, manufacturer: str, part_number: str) -> TypeDefinition:
-        def one(pool: list[TypeDefinition]) -> TypeDefinition | None:
-            matches = [
-                d for d in pool if d.manufacturer == manufacturer and d.part_number == part_number
-            ]
+        """The file for the PID a device reports (see the module docstring for the order)."""
+
+        def one(pool: list[TypeDefinition], matches_: Any, by: str) -> TypeDefinition | None:
+            matches = [d for d in pool if d.manufacturer == manufacturer and matches_(d)]
             if len(matches) > 1:
                 raise LibraryError(
-                    f"part number {part_number!r} is in several files: "
+                    f"{manufacturer} {part_number!r} matches several files by {by}: "
                     + ", ".join(d.source for d in matches)
                 )
             return matches[0] if matches else None
 
-        found = one(self.local) or one(self.library.definitions(manufacturer))
+        found = one(self.local, lambda d: d.part_number == part_number, "part number")
         if found is not None:
             return found
-        raise LibraryError(
-            f"{manufacturer} part number {part_number!r} isn't in the device type library "
-            f"at {self.library.sha[:7]}"
-            + (" or the local types" if self.local else "")
-            + "; add a file in the library's format to --local-types"
+        library = self.library.definitions(manufacturer)
+        found = one(library, lambda d: d.part_number == part_number, "part number")
+        if found is not None:
+            return found
+        for by, matches_ in (
+            ("file name", lambda d: d.stem == part_number),
+            ("model", lambda d: d.model == part_number),
+        ):
+            found = one(library, matches_, by)
+            if found is not None:
+                return TypeDefinition(
+                    found.source,
+                    {**found.data, "part_number": part_number},
+                    found.stem,
+                    note=(
+                        f"found by {by}: {found.source} has part_number "
+                        f"{found.part_number!r}; imported with part_number {part_number!r}, "
+                        "as the device reports it"
+                    ),
+                )
+        raise LibraryError(self._not_found(manufacturer, part_number, library))
+
+    def _not_found(self, manufacturer: str, part_number: str, library: list[TypeDefinition]) -> str:
+        where = f"the device type library at {self.library.sha[:7]}"
+        if self.local:
+            where += " or the local types"
+        message = (
+            f"{manufacturer} {part_number!r} (as the device reports it) isn't in {where}: "
+            "no file has it as part_number, file name or model"
         )
+        candidates = {d.part_number: d for d in library if d.part_number}
+        close = difflib.get_close_matches(part_number, list(candidates), n=3, cutoff=0.8)
+        if close:
+            message += (
+                " (closest: "
+                + ", ".join(f"{candidates[pn].source} with part_number {pn!r}" for pn in close)
+                + ")"
+            )
+        return message + "; add a file in the library's format to --local-types"

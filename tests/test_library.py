@@ -106,8 +106,62 @@ def test_unknown_manufacturer(tmp_path: Path) -> None:
 
 def test_unknown_part_number_points_to_local_types(tmp_path: Path) -> None:
     source = TypeSource(library(tmp_path, FakeGitHub(FILES)))
-    with pytest.raises(LibraryError, match=r"'N9K-X' isn't in .* at aaaaaaa.*--local-types"):
+    with pytest.raises(LibraryError) as exc:
         source.find("Cisco", "N9K-X")
+    assert str(exc.value) == (
+        "Cisco 'N9K-X' (as the device reports it) isn't in the device type library at "
+        "aaaaaaa: no file has it as part_number, file name or model; add a file in the "
+        "library's format to --local-types"
+    )
+
+
+#: Named and modelled after the FEX's PID, but filed under a shorter part number.
+FEX_YAML = """\
+manufacturer: Cisco
+model: N2K-C2348TQ-10GE
+slug: cisco-n2k-c2348tq-10ge
+part_number: N2K-C2348TQ
+u_height: 1
+is_full_depth: true
+"""
+
+
+def test_falls_back_to_the_file_name(tmp_path: Path) -> None:
+    files = {
+        **FILES,
+        "N2K-C2348TQ-10GE.yaml": FEX_YAML.replace("model: N2K-C2348TQ-10GE", "model: FEX"),
+    }
+    found = TypeSource(library(tmp_path, FakeGitHub(files), SHA)).find("Cisco", "N2K-C2348TQ-10GE")
+    assert found.part_number == "N2K-C2348TQ-10GE"
+    assert found.model == "FEX"
+    assert found.note == (
+        "found by file name: library@aaaaaaa Cisco/N2K-C2348TQ-10GE.yaml has part_number "
+        "'N2K-C2348TQ'; imported with part_number 'N2K-C2348TQ-10GE', as the device reports it"
+    )
+
+
+def test_falls_back_to_the_model(tmp_path: Path) -> None:
+    files = {**FILES, "fex.yaml": FEX_YAML}
+    found = TypeSource(library(tmp_path, FakeGitHub(files), SHA)).find("Cisco", "N2K-C2348TQ-10GE")
+    assert found.part_number == "N2K-C2348TQ-10GE"
+    assert found.note is not None
+    assert found.note.startswith("found by model:")
+
+
+def test_part_number_wins_over_name_and_model(tmp_path: Path) -> None:
+    files = {**FILES, "N2K-C2348TQ-10GE.yaml": FEX_YAML}
+    found = TypeSource(library(tmp_path, FakeGitHub(files), SHA)).find("Cisco", "N2K-C2348TQ")
+    assert found.note is None
+    assert found.part_number == "N2K-C2348TQ"
+
+
+def test_not_found_names_the_closest_files(tmp_path: Path) -> None:
+    files = {**FILES, "x.yaml": FEX_YAML.replace("model: N2K-C2348TQ-10GE", "model: FEX")}
+    with pytest.raises(LibraryError) as exc:
+        TypeSource(library(tmp_path, FakeGitHub(files), SHA)).find("Cisco", "N2K-C2348TQ-10G")
+    assert "(closest: library@aaaaaaa Cisco/x.yaml with part_number 'N2K-C2348TQ')" in str(
+        exc.value
+    )
 
 
 def test_local_types_win(tmp_path: Path) -> None:

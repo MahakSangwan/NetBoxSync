@@ -273,7 +273,10 @@ def test_import_types_names_the_devices_of_a_missing_model(
         cli, "Library", lambda ref, cache_dir: Library(ref, cache_dir=workdir / "c2", fetch=github)
     )
     assert cli.main(["import-types", "--dry-run"]) == cli.EXIT_FAILED
-    assert "'N9K-C93180YC-EX' isn't in the device type library" in caplog.text
+    assert (
+        "'N9K-C93180YC-EX' (as the device reports it) isn't in the device type library"
+        in caplog.text
+    )
     assert "(used by sw1, sw2)" in caplog.text
 
 
@@ -294,6 +297,32 @@ def test_import_types_includes_fex_models(
     workdir, _, writer = cli_env
     write_snapshot(snapshot_with_fex(), workdir / "snapshots")
     assert cli.main(["import-types"]) == cli.EXIT_FAILED  # the fake library has no FEX
-    assert "'N2K-C2248TP-1GE' isn't in the device type library" in caplog.text
+    assert (
+        "'N2K-C2248TP-1GE' (as the device reports it) isn't in the device type library"
+        in caplog.text
+    )
     assert "(used by sw1 FEX 105)" in caplog.text
     assert len(writer.types) == 1  # the switch itself was still imported
+
+
+def test_a_file_found_by_name_is_imported_with_the_reported_part_number() -> None:
+    found_by_name = TypeDefinition(
+        "library@aaaaaaa Cisco/N2K-C2348TQ-10GE.yaml",
+        {**yaml.safe_load(SWITCH_YAML), "part_number": "N2K-C2348TQ-10GE"},
+        "N2K-C2348TQ-10GE",
+        note="found by file name: ... has part_number 'N2K-C2348TQ'",
+    )
+    writer = FakeWriter()
+    report = import_types(
+        {("Cisco", "N2K-C2348TQ-10GE"): ["sw1 FEX 105"]},
+        Source(found_by_name),
+        empty_netbox(),
+        writer,
+    )
+    assert report.ok
+    [fields] = writer.types.values()
+    assert fields["part_number"] == "N2K-C2348TQ-10GE"
+    assert report.warnings[0] == (
+        "Cisco N2K-C2348TQ-10GE: found by file name: ... has part_number 'N2K-C2348TQ' "
+        "(used by sw1 FEX 105)"
+    )
