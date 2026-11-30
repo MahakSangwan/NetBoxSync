@@ -12,6 +12,7 @@ from netboxsync.device_types import import_types, prepare
 from netboxsync.library import Library, LibraryError, TypeDefinition, TypeSource
 from netboxsync.netbox import NetBoxError
 from netboxsync.snapshot import write_snapshot
+from tests.test_interfaces import snapshot as snapshot_with_fex
 from tests.test_library import FILES, NEXUS_YAML, SHA, FakeGitHub
 from tests.test_netbox_check import NETBOX, NEXUS, FakeNetBox
 from tests.test_snapshot import make_snapshot
@@ -285,3 +286,14 @@ def test_import_types_without_snapshots_is_an_input_error(
 def test_import_types_pinned_commit(cli_env: tuple[Path, FakeNetBox, FakeWriter]) -> None:
     code = cli.main(["import-types", "--part-number", "CISCO1720", "--library-ref", SHA])
     assert code == cli.EXIT_OK
+
+
+def test_import_types_includes_fex_models(
+    cli_env: tuple[Path, FakeNetBox, FakeWriter], caplog: pytest.LogCaptureFixture
+) -> None:
+    workdir, _, writer = cli_env
+    write_snapshot(snapshot_with_fex(), workdir / "snapshots")
+    assert cli.main(["import-types"]) == cli.EXIT_FAILED  # the fake library has no FEX
+    assert "'N2K-C2248TP-1GE' isn't in the device type library" in caplog.text
+    assert "(used by sw1 FEX 105)" in caplog.text
+    assert len(writer.types) == 1  # the switch itself was still imported

@@ -1,0 +1,281 @@
+"""Slice 2: interfaces (D30)."""
+
+from dataclasses import replace
+from typing import Any
+
+from netsdk.cisco.nxos import NXOSFEX, NXOSInterface
+
+from netboxsync import ingest, interfaces
+from netboxsync.inputs import FEXType, IngestInput
+from netboxsync.netbox import CheckReport, DeviceTypeRecord, InterfaceRecord
+from netboxsync.snapshot import GetterResult, GetterStatus, Snapshot, dump_result
+from tests.conftest import device_file
+from tests.test_devices import record
+from tests.test_netbox_check import NETBOX, NEXUS, FakeNetBox
+from tests.test_snapshot import make_snapshot
+
+#: Interface templates of NEXUS (id 50), as import-types leaves them.
+TEMPLATES = {
+    "mgmt0": "1000base-t",
+    "Ethernet1/1": "25gbase-x-sfp28",
+    "Ethernet1/2": "25gbase-x-sfp28",
+}
+
+FEX_TYPE = DeviceTypeRecord(
+    70, "N2K-C2248TP-1GE", "Cisco", 1.0, True, part_number="N2K-C2248TP-1GE"
+)
+FEX_TEMPLATES = {"Ethernet1/1/1": "1000base-t", "Ethernet1/1/2": "1000base-t", "Fan 1": "other"}
+
+
+def iface(name: str, **kw: Any) -> NXOSInterface:
+    values: dict[str, Any] = {"name": name, "enabled": True, "oper_up": True}
+    values.update(kw)
+    return NXOSInterface(**values)
+
+
+DEVICE_INTERFACES = [
+    iface("mgmt0", mtu=1500, description="oob"),
+    iface("Ethernet1/1", description="uplink", mtu=9216),
+    iface("Ethernet1/2", enabled=False),
+    iface("Ethernet1/49/1"),  # breakout: not in the template
+    iface("Ethernet1/1.100", description="sub"),
+    iface("port-channel10", mtu=9216),
+    iface("port-channel10.20"),
+    iface("Vlan10", description="users"),
+    iface("loopback0"),
+    iface("nve1"),
+    iface("Ethernet105/1/1"),
+    iface("Ethernet105/1/2", description="server"),
+    iface("Ethernet105/1/48"),  # not in the FEX type's templates
+    iface("Null0"),
+]
+
+
+def fex(fex_id: int = 105, model: str | None = "N2K-C2248TP-1GE") -> NXOSFEX:
+    return NXOSFEX(fex_id=fex_id, model=model, online=True, state="Online")
+
+
+def snapshot(
+    ifaces: list[NXOSInterface] | None = None, fexes: list[NXOSFEX] | None = None
+) -> Snapshot:
+    getters = {
+        "interfaces": GetterResult(
+            status=GetterStatus.OK,
+            data=dump_result("cisco-nxos", "interfaces", ifaces or DEVICE_INTERFACES),
+        ),
+        "fexes": GetterResult(
+            status=GetterStatus.OK, data=dump_result("cisco-nxos", "fexes", fexes or [fex()])
+        ),
+    }
+    return make_snapshot(**getters)
+
+
+def netbox(**kw: Any) -> FakeNetBox:
+    values: dict[str, Any] = {
+        "device_types": [NEXUS, FEX_TYPE],
+        "templates": {50: TEMPLATES, 70: FEX_TEMPLATES},
+    }
+    values.update(kw)
+    return FakeNetBox(NETBOX.objects, **values)
+
+
+def resolved(snap: Snapshot | None = None, reader: FakeNetBox | None = None) -> IngestInput:
+    return ingest.resolve(device_file(), snap or snapshot(), reader or netbox())
+
+
+def planned() -> dict[str, interfaces.Planned]:
+    return {p.name: p for p in interfaces.plan(resolved())}
+
+
+def run_check(inp: IngestInput) -> CheckReport:
+    report = CheckReport()
+    interfaces.check(inp, netbox(), report)
+    return report
+
+
+# -- NetBox's view -------------------------------------------------------------
+
+
+def test_view_has_the_templates_and_the_fex_ports() -> None:
+    view = resolved().interface_view
+    assert view is not None
+    assert dict(view.existing) == TEMPLATES
+    assert view.fexes == (
+        FEXType(
+            105,
+            "N2K-C2248TP-1GE",
+            found=True,
+            ports={"Ethernet105/1/1": "1000base-t", "Ethernet105/1/2": "1000base-t"},
+        ),
+    )
+
+
+def test_view_of_an_existing_device_adds_its_interfaces() -> None:
+    added = InterfaceRecord(1, "Ethernet1/49/1", "other", True, None, "", None)
+    reader = netbox(devices=[record()], interfaces={100: [added]})
+    view = resolved(reader=reader).interface_view
+    assert view is not None
+    assert view.existing["Ethernet1/49/1"] == "other"
+
+
+def test_fex_without_a_type() -> None:
+    view = resolved(reader=netbox(device_types=[NEXUS])).interface_view
+    assert view is not None
+    assert view.fexes == (FEXType(105, "N2K-C2248TP-1GE"),)
+
+
+# -- planning ----------------------------------------------------------------
+
+
+def test_template_interfaces_keep_their_type() -> None:
+    p = planned()
+    assert p["Ethernet1/1"] == interfaces.Planned(
+        "Ethernet1/1", None, True, 9216, "uplink", None, "existing"
+    )
+    assert p["Ethernet1/2"].enabled is False
+    assert p["Ethernet1/2"].description == ""  # the device has none: cleared (D27)
+
+
+def test_logical_interfaces_are_typed() -> None:
+    p = planned()
+    assert p["port-channel10"].type == "lag"
+    for name in ("Vlan10", "loopback0", "nve1"):
+        assert p[name].type == "virtual", name
+
+
+def test_sub_interfaces_are_virtual_with_a_parent() -> None:
+    p = planned()
+    assert (p["Ethernet1/1.100"].type, p["Ethernet1/1.100"].parent) == ("virtual", "Ethernet1/1")
+    assert p["port-channel10.20"].parent == "port-channel10"
+
+
+def test_fex_ports_take_the_fex_types_type() -> None:
+    p = planned()
+    assert (p["Ethernet105/1/1"].type, p["Ethernet105/1/1"].origin) == ("1000base-t", "fex")
+    assert (p["Ethernet105/1/48"].type, p["Ethernet105/1/48"].origin) == ("other", "unknown")
+
+
+def test_unknown_physical_ports_are_other() -> None:
+    assert planned()["Ethernet1/49/1"].type == "other"
+
+
+def test_null_is_skipped() -> None:
+    assert "Null0" not in planned()
+
+
+def test_without_netbox_nothing_is_typed() -> None:
+    inp = IngestInput(device_file(), snapshot())
+    assert all(p.type is None for p in interfaces.plan(inp))
+
+
+def test_failed_getter_plans_nothing() -> None:
+    failed = GetterResult(status=GetterStatus.ERROR, error_type="X", error="boom")
+    inp = resolved(make_snapshot(interfaces=failed))
+    assert interfaces.plan(inp) == []
+    assert interfaces.build(inp) == []
+    report = run_check(inp)
+    assert report.warnings == [
+        "interfaces weren't collected (error); the interfaces slice is skipped"
+    ]
+
+
+# -- building ------------------------------------------------------------------
+
+
+def test_entities() -> None:
+    entities = {e.interface.name: e.interface for e in interfaces.build(resolved())}
+    eth = entities["Ethernet1/1"]
+    assert eth.device.name == "sw1.example.net"
+    assert eth.device.site.name == "NYC-DC01"
+    assert eth.type == ""  # unset: NetBox's template type stays
+    assert (eth.enabled, eth.mtu, eth.description) == (True, 9216, "uplink")
+    assert [t.name for t in eth.tags] == ["netboxsync"]
+    assert not eth.HasField("parent")
+    assert entities["Ethernet1/2"].HasField("description")  # sent empty, to clear it
+    assert not entities["Ethernet1/2"].HasField("mtu")
+
+
+def test_sub_interface_carries_its_parents_type() -> None:
+    entities = {e.interface.name: e.interface for e in interfaces.build(resolved())}
+    assert entities["port-channel10.20"].parent.name == "port-channel10"
+    assert entities["port-channel10.20"].parent.type == "lag"
+    assert entities["Ethernet1/1.100"].parent.type == ""  # from the template
+
+
+# -- checking ----------------------------------------------------------------
+
+
+def test_check_reports_what_is_created_and_what_is_odd() -> None:
+    report = run_check(resolved())
+    assert report.ok
+    assert report.creates == ["10 interfaces (2 1000base-t, 1 lag, 2 other, 5 virtual)"]
+    assert report.updates == ["3 interfaces from the device type (enabled, MTU, description)"]
+    assert report.warnings == [
+        "2 interface(s) aren't in 'Nexus 93180YC-EX''s templates and will be created as "
+        "'other': Ethernet1/49/1, Ethernet105/1/48"
+    ]
+
+
+def test_check_reports_template_names_the_device_lacks() -> None:
+    snap = snapshot([iface("mgmt0"), iface("Ethernet1/1")])
+    report = run_check(resolved(snap))
+    assert (
+        "1 interface(s) in NetBox (or 'Nexus 93180YC-EX''s templates) aren't on the device: "
+        "Ethernet1/2" in report.warnings[0]
+    )
+
+
+def test_check_reports_a_fex_without_a_type() -> None:
+    inp = resolved(reader=netbox(device_types=[NEXUS]))
+    report = run_check(inp)
+    assert report.warnings[0].startswith(
+        "FEX 105 (N2K-C2248TP-1GE) has no device type in NetBox (by part number), so its "
+        "3 ports are created as 'other'"
+    )
+    # Its ports aren't listed again among the unknown ones.
+    assert report.warnings[1].endswith("'other': Ethernet1/49/1")
+
+
+def test_many_names_are_cut_short() -> None:
+    snap = snapshot([iface(f"Ethernet1/{n}/1") for n in range(10, 25)])
+    report = run_check(resolved(snap))
+    assert report.warnings[0].endswith("Ethernet1/19/1 and 5 more")
+
+
+# -- verifying ---------------------------------------------------------------
+
+
+def applied(inp: IngestInput, **changes: Any) -> FakeNetBox:
+    """A NetBox where slice 2 was applied, with `changes` to one interface."""
+    records = [
+        InterfaceRecord(
+            n,
+            p.name,
+            p.type or TEMPLATES.get(p.name),
+            p.enabled,
+            p.mtu,
+            p.description,
+            p.parent,
+        )
+        for n, p in enumerate(interfaces.plan(inp))
+    ]
+    if changes:
+        records[1] = replace(records[1], **changes)
+    return netbox(devices=[record()], interfaces={100: records})
+
+
+def test_verify_matches() -> None:
+    inp = resolved()
+    assert interfaces.verify(inp, applied(inp), timeout=0) == []
+
+
+def test_verify_lists_differences() -> None:
+    inp = resolved()
+    problems = interfaces.verify(inp, applied(inp, description="old"), timeout=0)
+    assert problems == ["interface 'Ethernet1/1' description is 'old', expected 'uplink'"]
+
+
+def test_verify_missing_interface() -> None:
+    inp = resolved()
+    problems = interfaces.verify(inp, netbox(devices=[record()]), timeout=0)
+    assert "interface 'mgmt0' is missing" in problems

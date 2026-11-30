@@ -9,13 +9,13 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from netboxsync import __version__, devices
+from netboxsync import __version__, ingest
 from netboxsync.collect import CollectError, collect, open_device
 from netboxsync.config import ConfigError, DeviceFile, load_device_file
 from netboxsync.device_types import import_types
 from netboxsync.diode import DryRunIngester, IngestError, connect, new_run_id, send
 from netboxsync.drivers import DRIVERS
-from netboxsync.ingest import build_entities, check_snapshot
+from netboxsync.ingest import check_snapshot, resolve
 from netboxsync.inputs import IngestInput
 from netboxsync.library import Library, LibraryError, TypeSource, load_local_types
 from netboxsync.netbox import (
@@ -38,6 +38,9 @@ from netboxsync.snapshot import (
 log = logging.getLogger("netboxsync")
 
 EXIT_OK, EXIT_FAILED, EXIT_INPUT = 0, 1, 2
+
+#: Read-back differences logged per slice before the rest are counted.
+MAX_PROBLEMS = 20
 
 
 def device_label(path: Path) -> str:
@@ -213,7 +216,7 @@ def _check_command(args: argparse.Namespace) -> int:
             raise
         log.warning("%s: %s; checking the device file only", label, exc)
         return _check(device_file, label, None, reader)
-    return _check(device_file, label, _input(device_file, snapshot, reader), reader)
+    return _check(device_file, label, resolve(device_file, snapshot, reader), reader)
 
 
 def _snapshot(
@@ -232,15 +235,6 @@ def _snapshot(
         )
     log.info("%s: using snapshot %s (collected %s)", label, path, snapshot.collected_at)
     return path, snapshot
-
-
-def _input(device_file: DeviceFile, snapshot: Snapshot, reader: NetBoxReader | None) -> IngestInput:
-    """With the device's NetBox type, when there's a reader and exactly one match."""
-    inp = IngestInput(device_file, snapshot)
-    if reader is None:
-        return inp
-    found = devices.netbox_device_types(inp, reader)
-    return IngestInput(device_file, snapshot, found[0] if len(found) == 1 else None)
 
 
 def _collect(args: argparse.Namespace) -> int:
@@ -275,9 +269,19 @@ def _wanted_types(args: argparse.Namespace) -> dict[tuple[str, str], list[str]]:
             continue
         log.info("%s: %s %s", folder.name, facts.vendor, facts.model)
         wanted.setdefault((facts.vendor, facts.model), []).append(folder.name)
+        for fex_id, model in _fex_models(args.snapshot_dir, folder.name):
+            # A FEX's ports take their types from its own device type (D30).
+            wanted.setdefault((facts.vendor, model), []).append(f"{folder.name} FEX {fex_id}")
     if not wanted:
         raise ConfigError(f"{args.snapshot_dir}: no snapshots; collect first, or use --part-number")
     return wanted
+
+
+def _fex_models(snapshot_dir: Path, label: str) -> list[tuple[int, str]]:
+    snapshot = read_snapshot(latest_snapshot_path(snapshot_dir, label))
+    if snapshot.status("fexes") is not GetterStatus.OK:
+        return []
+    return [(f.fex_id, f.model) for f in snapshot.get("fexes") if f.model]
 
 
 def _import_types(args: argparse.Namespace) -> int:
@@ -306,58 +310,50 @@ def _ingest(args: argparse.Namespace) -> int:
     label = device_label(args.device_file)
     path, snapshot = _snapshot(args, device_file, label)
     reader = None if args.no_check else PynetboxReader.from_env()
-    inp = _input(device_file, snapshot, reader)
+    inp = resolve(device_file, snapshot, reader)
     if reader is not None and _check(device_file, label, inp, reader) != EXIT_OK:
         return EXIT_FAILED
 
-    entities = build_entities(inp)
     run_id = new_run_id()
     if args.dry_run:
         dry = DryRunIngester(args.dry_run_dir)
-        sent = send(dry, entities, run_id=run_id, device_label=label, snapshot=path)
+        sent = sum(
+            send(dry, s.build(inp), run_id=run_id, device_label=label, snapshot=path)
+            for s in ingest.SLICES
+        )
         if sent:
             log.info("%s: dry run, %d request(s) written to %s", label, sent, args.dry_run_dir)
         return EXIT_OK
 
-    if not entities:
-        log.info("%s: no slices produce entities; nothing sent", label)
-        return EXIT_OK
     assert reader is not None  # --no-check is refused without --dry-run
     client = connect()
     try:
-        send(client, entities, run_id=run_id, device_label=label, snapshot=path)
+        for s in ingest.SLICES:
+            entities = s.build(inp)
+            if not entities:
+                log.info("%s: %s: nothing to send", label, s.name)
+                continue
+            send(client, entities, run_id=run_id, device_label=label, snapshot=path)
+            log.info("%s: %s accepted by Diode (run %s); reading it back", label, s.name, run_id)
+            problems = s.verify(inp, reader, args.verify_timeout)
+            if problems:
+                for problem in problems[:MAX_PROBLEMS]:
+                    log.error("%s: %s", label, problem)
+                if len(problems) > MAX_PROBLEMS:
+                    log.error("%s: ... and %d more", label, len(problems) - MAX_PROBLEMS)
+                log.error(
+                    "%s: %s: NetBox doesn't match what was sent after %.0fs; Diode may still "
+                    "be working, or rejected it: look up run %s in Diode. Later slices not sent",
+                    label,
+                    s.name,
+                    args.verify_timeout,
+                    run_id,
+                )
+                return EXIT_FAILED
+            log.info("%s: %s: NetBox matches what was sent", label, s.name)
     finally:
         client.close()
-    log.info("%s: ingest accepted by Diode (run %s); reading it back", label, run_id)
-    return _verify(inp, reader, label, run_id, args.verify_timeout)
-
-
-def _verify(inp: IngestInput, reader: NetBoxReader, label: str, run_id: str, timeout: float) -> int:
-    result = devices.verify(inp, reader, timeout=timeout)
-    if result.ok:
-        assert result.device is not None
-        log.info(
-            "%s: NetBox shows device #%d %r as sent", label, result.device.id, result.device.name
-        )
-        return EXIT_OK
-    if result.device is None:
-        log.error(
-            "%s: after %.0fs NetBox has no device with chassis serial %r; Diode may still be "
-            "working, or rejected it: look up run %s in Diode",
-            label,
-            timeout,
-            inp.facts.serial_number,
-            run_id,
-        )
-    else:
-        for key, (want, have) in result.differences.items():
-            log.error(
-                "%s: device #%d %s is %r, expected %r", label, result.device.id, key, have, want
-            )
-        log.error(
-            "%s: NetBox doesn't match what was sent after %.0fs (run %s)", label, timeout, run_id
-        )
-    return EXIT_FAILED
+    return EXIT_OK
 
 
 if __name__ == "__main__":

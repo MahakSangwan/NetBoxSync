@@ -8,6 +8,7 @@ from netboxlabs.diode.sdk.ingester import Entity, Site, Tag
 
 from netboxsync import cli, ingest, netbox
 from netboxsync.diode import TAG, DryRunIngester, IngestError, send, warn_if_tls_verify_skipped
+from netboxsync.netbox import InterfaceRecord
 from netboxsync.snapshot import write_snapshot
 from tests.test_devices import record
 from tests.test_netbox_check import NETBOX, FakeNetBox
@@ -81,6 +82,25 @@ def test_dry_run_writes_the_request(tmp_path: Path) -> None:
     assert request["metadata"]["run_id"] == "r1"
 
 
+def dry_run_entities(workdir: Path) -> list[dict[str, Any]]:
+    """Every entity in the dry-run output, in the order the files were written."""
+    return [
+        entity
+        for path in sorted((workdir / "dryrun").glob("*.json"))
+        for entity in json.loads(path.read_text())["entities"]
+    ]
+
+
+def only_slice(entities: list[Any]) -> list[Any]:
+    def no_check(*args: Any) -> None:
+        pass
+
+    def verified(*args: Any) -> list[str]:
+        return []
+
+    return [ingest.Slice("test", lambda inp: entities, no_check, verified)]
+
+
 @pytest.fixture
 def workdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.chdir(tmp_path)
@@ -90,7 +110,7 @@ def workdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def test_ingest_dry_run_without_netbox(workdir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(ingest, "SLICES", [("test", lambda inp: [site_entity()])])
+    monkeypatch.setattr(ingest, "SLICES", only_slice([site_entity()]))
     assert cli.main(["ingest", "sw1.yaml", "--dry-run", "--no-check"]) == cli.EXIT_OK
     assert len(list((workdir / "dryrun").glob("*.json"))) == 1
 
@@ -102,7 +122,7 @@ def test_no_check_needs_dry_run(workdir: Path) -> None:
 def test_ingest_runs_the_check_first(workdir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (workdir / "sw1.yaml").write_text(DEVICE_YAML.replace("NYC-DC01", "NYC-DC1"))
     monkeypatch.setattr(netbox.PynetboxReader, "from_env", classmethod(lambda cls: NETBOX))
-    monkeypatch.setattr(ingest, "SLICES", [("test", lambda inp: [site_entity()])])
+    monkeypatch.setattr(ingest, "SLICES", only_slice([site_entity()]))
     assert cli.main(["ingest", "sw1.yaml", "--dry-run"]) == cli.EXIT_FAILED
     assert not (workdir / "dryrun").exists()
 
@@ -136,16 +156,14 @@ def fake_netbox(monkeypatch: pytest.MonkeyPatch) -> FakeNetBox:
 
 def test_dry_run_sends_the_device(workdir: Path, fake_netbox: FakeNetBox) -> None:
     assert cli.main(["ingest", "sw1.yaml", "--dry-run"]) == cli.EXIT_OK
-    (out,) = (workdir / "dryrun").glob("*.json")
-    device = json.loads(out.read_text())["entities"][0]["device"]
+    device = dry_run_entities(workdir)[0]["device"]
     assert device["name"] == "sw1.example.net"
     assert device["custom_fields"] == {"chassis_serial": {"text": "FDO12345678"}}
 
 
 def test_dry_run_refers_to_the_netbox_type(workdir: Path, fake_netbox: FakeNetBox) -> None:
     assert cli.main(["ingest", "sw1.yaml", "--dry-run"]) == cli.EXIT_OK
-    (out,) = (workdir / "dryrun").glob("*.json")
-    device_type = json.loads(out.read_text())["entities"][0]["device"]["device_type"]
+    device_type = dry_run_entities(workdir)[0]["device"]["device_type"]
     assert device_type["model"] == "Nexus 93180YC-EX"
     assert device_type["part_number"] == "N9K-C93180YC-EX"
 
@@ -179,15 +197,51 @@ def test_check_without_a_snapshot_checks_the_file_only(
 def test_ingest_reads_the_device_back(
     workdir: Path, fake_netbox: FakeNetBox, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    rec = RecordingIngester()
+    rec = Applying(fake_netbox)
     monkeypatch.setattr(cli, "connect", lambda: rec)
-
-    def applied(*args: Any, **kwargs: Any) -> None:
-        fake_netbox.device_list = [record()]
-
-    monkeypatch.setattr(rec, "close", applied)  # "Diode" applies it once the client is done
     assert cli.main(["ingest", "sw1.yaml"]) == cli.EXIT_OK
-    assert len(rec.calls) == 1
+    assert [len(entities) for entities, _ in rec.calls] == [1, 2]  # device, then interfaces
+
+
+class Applying(RecordingIngester):
+    """A Diode that applies each request to the fake NetBox straight away."""
+
+    def __init__(self, netbox_: FakeNetBox) -> None:
+        super().__init__()
+        self.netbox = netbox_
+
+    def ingest(self, entities: Any, *, metadata: dict[str, Any] | None = None) -> Any:
+        for entity in entities:
+            if entity.HasField("device"):
+                self.netbox.device_list = [record()]
+            if entity.HasField("interface"):
+                i = entity.interface
+                self.netbox.interface_list.setdefault(100, []).append(
+                    InterfaceRecord(
+                        id=len(self.netbox.interface_list.get(100, [])) + 1,
+                        name=i.name,
+                        type=i.type or None,
+                        enabled=i.enabled,
+                        mtu=i.mtu if i.HasField("mtu") else None,
+                        description=i.description,
+                        parent=i.parent.name if i.HasField("parent") else None,
+                    )
+                )
+        return super().ingest(entities, metadata=metadata)
+
+
+def test_ingest_stops_when_a_slice_does_not_read_back(
+    workdir: Path,
+    fake_netbox: FakeNetBox,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    rec = RecordingIngester()  # accepts, but nothing is ever applied
+    fake_netbox.device_list = [record()]  # the device is there, interfaces never arrive
+    monkeypatch.setattr(cli, "connect", lambda: rec)
+    assert cli.main(["ingest", "sw1.yaml", "--verify-timeout", "0"]) == cli.EXIT_FAILED
+    assert "interface 'mgmt0' is missing" in caplog.text
+    assert "interfaces: NetBox doesn't match" in caplog.text
 
 
 def test_ingest_fails_when_netbox_differs(

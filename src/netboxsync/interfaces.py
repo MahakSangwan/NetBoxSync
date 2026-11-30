@@ -1,0 +1,255 @@
+"""Slice 2: interfaces (D30).
+
+Physical interfaces already exist when this slice runs: NetBox created them
+from the device type's templates (D29). They're updated from the device
+(enabled, MTU, description) and keep their type. Everything else the device
+reports is created:
+
+- port-channels as `lag`; VLAN interfaces, loopbacks, tunnels, NVE and BDI as
+  `virtual`; sub-interfaces as `virtual` with their parent;
+- FEX ports with the type of the same port on the FEX's own device type,
+  whose templates are named as if the FEX stood alone ("Ethernet1/1/3" is
+  "Ethernet105/1/3" on the parent);
+- any other physical port the template lacks (network-module uplinks, line
+  cards, breakouts) as `other`, listed by `check`; the modules slice fixes them.
+
+Not sent: speed and duplex (negotiated, operational: D25), MAC addresses,
+LAG membership (slice 3), VRFs and IPs (slice 4), switchport mode and VLANs
+(slice 5). Descriptions follow the device, an empty one included (D27).
+"""
+
+import logging
+import re
+import time
+from collections import Counter
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+from netboxlabs.diode.sdk.ingester import Device, Entity, Interface, Site
+
+from netboxsync.diode import TAG
+from netboxsync.inputs import IngestInput
+from netboxsync.netbox import CheckReport, InterfaceRecord, NetBoxReader
+from netboxsync.snapshot import GetterStatus
+
+log = logging.getLogger(__name__)
+
+LAG, VIRTUAL, OTHER = "lag", "virtual", "other"
+
+_LOGICAL = re.compile(r"^(port-channel|vlan|loopback|tunnel|nve|bdi)\d", re.IGNORECASE)
+#: Reported, but nothing to model.
+_SKIPPED = re.compile(r"^null\d", re.IGNORECASE)
+#: A FEX port on the parent: Ethernet<fex>/1/<port>; FEX IDs are 100-199.
+_FEX_PORT = re.compile(r"^Ethernet(1\d\d)/(\d+/\d+)$")
+#: How many names a warning lists before counting the rest.
+MAX_NAMES = 10
+
+
+@dataclass(frozen=True)
+class Planned:
+    """One interface as slice 2 will send it."""
+
+    name: str
+    #: Sent only for interfaces this slice creates; None keeps NetBox's.
+    type: str | None
+    enabled: bool
+    mtu: int | None
+    description: str
+    parent: str | None
+    #: Why it gets its type: "existing", "logical", "sub-interface", "fex", "unknown".
+    origin: str
+
+
+def fex_template_name(template: str, fex_id: int) -> str | None:
+    """ "Ethernet1/1/3" on a FEX's own type -> "Ethernet105/1/3" on the parent."""
+    m = re.match(r"^Ethernet1/(\d+/\d+)$", template)
+    return f"Ethernet{fex_id}/{m.group(1)}" if m else None
+
+
+def collected(inp: IngestInput) -> bool:
+    return inp.snapshot.status("interfaces") is GetterStatus.OK
+
+
+def plan(inp: IngestInput) -> list[Planned]:
+    if not collected(inp):
+        return []
+    view = inp.interface_view
+    existing = view.existing if view else {}
+    fex_ports = {name: t for fex in (view.fexes if view else ()) for name, t in fex.ports.items()}
+    reported = [i for i in inp.snapshot.get("interfaces") if not _SKIPPED.match(i.name)]
+
+    def kind(name: str) -> tuple[str | None, str]:
+        if "." in name:
+            return VIRTUAL, "sub-interface"
+        if m := _LOGICAL.match(name):
+            return (LAG if m.group(1).lower() == "port-channel" else VIRTUAL), "logical"
+        if name in fex_ports:
+            return fex_ports[name], "fex"
+        return OTHER, "unknown"
+
+    planned = []
+    for iface in reported:
+        if view is None or iface.name in existing:
+            # Without NetBox's view (--no-check dry run), nothing is assumed missing.
+            type_, origin = None, "existing"
+        else:
+            type_, origin = kind(iface.name)
+        planned.append(
+            Planned(
+                name=iface.name,
+                type=type_,
+                enabled=iface.enabled,
+                mtu=iface.mtu,
+                description=iface.description or "",
+                parent=iface.name.split(".", 1)[0] if "." in iface.name else None,
+                origin=origin,
+            )
+        )
+    return planned
+
+
+def build(inp: IngestInput) -> list[Any]:
+    planned = plan(inp)
+    df, facts = inp.device_file, inp.facts
+    types = {p.name: p.type for p in planned}
+
+    def device() -> Any:
+        return Device(name=facts.hostname, site=Site(name=df.site))
+
+    def parent(name: str) -> Any:
+        # Carries the parent's type when this slice creates it too, so the
+        # order Diode applies them in doesn't matter (D22).
+        return Interface(name=name, device=device(), type=types.get(name) or None)
+
+    return [
+        Entity(
+            interface=Interface(
+                name=p.name,
+                device=device(),
+                type=p.type,
+                enabled=p.enabled,
+                mtu=p.mtu,
+                description=p.description,
+                parent=parent(p.parent) if p.parent else None,
+                tags=[TAG],
+            )
+        )
+        for p in planned
+    ]
+
+
+# -- checking --------------------------------------------------------------
+
+
+def _names(names: list[str]) -> str:
+    shown = ", ".join(names[:MAX_NAMES])
+    return shown + (f" and {len(names) - MAX_NAMES} more" if len(names) > MAX_NAMES else "")
+
+
+def check(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
+    status = inp.snapshot.status("interfaces")
+    if status is not GetterStatus.OK:
+        report.warnings.append(
+            f"interfaces weren't collected ({status.value if status else 'missing'}); "
+            "the interfaces slice is skipped"
+        )
+        return
+    view = inp.interface_view
+    if view is None:
+        return
+    planned = plan(inp)
+    type_name = inp.device_type.model if inp.device_type else "its device type"
+
+    for fex in view.fexes:
+        if not fex.found:
+            ports = [p.name for p in planned if _fex_id(p.name) == fex.fex_id]
+            report.warnings.append(
+                f"FEX {fex.fex_id} ({fex.model or 'model unknown'}) has no device type in "
+                f"NetBox (by part number), so its {len(ports)} ports are created as "
+                f"{OTHER!r}; run import-types, or add the model to --local-types"
+            )
+    unknown = [p.name for p in planned if p.origin == "unknown"]
+    unknown_outside_fexes = [
+        n for n in unknown if _fex_id(n) not in {f.fex_id for f in view.fexes if not f.found}
+    ]
+    if unknown_outside_fexes:
+        report.warnings.append(
+            f"{len(unknown_outside_fexes)} interface(s) aren't in {type_name!r}'s templates and "
+            f"will be created as {OTHER!r}: {_names(unknown_outside_fexes)}"
+        )
+    reported = {p.name for p in planned}
+    absent = sorted(n for n in view.existing if n not in reported)
+    if absent:
+        report.warnings.append(
+            f"{len(absent)} interface(s) in NetBox (or {type_name!r}'s templates) aren't on "
+            f"the device: {_names(absent)}. A name the library spells differently from the "
+            "device gives two interfaces; fix it with --local-types"
+        )
+    created = Counter(p.type for p in planned if p.type is not None)
+    if created:
+        report.creates.append(
+            f"{sum(created.values())} interfaces ("
+            + ", ".join(f"{n} {t}" for t, n in sorted(created.items()))
+            + ")"
+        )
+    kept = sum(1 for p in planned if p.type is None)
+    if kept:
+        report.updates.append(f"{kept} interfaces from the device type (enabled, MTU, description)")
+
+
+def _fex_id(name: str) -> int | None:
+    m = _FEX_PORT.match(name)
+    return int(m.group(1)) if m else None
+
+
+# -- verifying -------------------------------------------------------------
+
+
+def _differences(planned: list[Planned], found: list[InterfaceRecord]) -> list[str]:
+    have = {i.name: i for i in found}
+    problems = []
+    for p in planned:
+        i = have.get(p.name)
+        if i is None:
+            problems.append(f"interface {p.name!r} is missing")
+            continue
+        expected: dict[str, Any] = {"enabled": p.enabled, "description": p.description}
+        if p.mtu is not None:
+            expected["mtu"] = p.mtu
+        if p.type is not None:
+            expected["type"] = p.type
+        if p.parent is not None:
+            expected["parent"] = p.parent
+        for key, want in expected.items():
+            if getattr(i, key) != want:
+                problems.append(
+                    f"interface {p.name!r} {key} is {getattr(i, key)!r}, expected {want!r}"
+                )
+    return problems
+
+
+def verify(
+    inp: IngestInput,
+    reader: NetBoxReader,
+    *,
+    timeout: float = 60.0,
+    interval: float = 3.0,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> list[str]:
+    """Read the interfaces back until they match, or `timeout`; returns what doesn't."""
+    planned = plan(inp)
+    if not planned:
+        return []
+    deadline = clock() + timeout
+    while True:
+        found = reader.devices(chassis_serial=inp.facts.serial_number)
+        if len(found) != 1:
+            problems = [f"device with chassis serial {inp.facts.serial_number!r} not found"]
+        else:
+            problems = _differences(planned, reader.interfaces(found[0].id))
+        if not problems or clock() >= deadline:
+            return problems
+        log.debug("interfaces not applied yet: %d differences", len(problems))
+        sleep(interval)

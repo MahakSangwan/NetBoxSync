@@ -1,12 +1,40 @@
-"""Everything one ingest works from: the device file, a snapshot, its device type."""
+"""Everything one ingest works from: the device file, a snapshot, and NetBox's view."""
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from typing import Any
 
 from netboxsync.config import DeviceFile
 from netboxsync.drivers import DRIVERS, Driver
 from netboxsync.netbox import DeviceTypeRecord
 from netboxsync.snapshot import Snapshot
+
+
+@dataclass(frozen=True)
+class FEXType:
+    """A FEX attached to the device, and its type in NetBox (D30)."""
+
+    fex_id: int
+    model: str | None
+    #: False when NetBox has no type for the model (by part number).
+    found: bool = False
+    #: The type's interface templates under the parent's names
+    #: ("Ethernet1/1/3" -> "Ethernet105/1/3"): name -> type.
+    ports: Mapping[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class InterfaceView:
+    """The interfaces NetBox has, or will have, before slice 2 runs (D30).
+
+    A new device gets its type's templates; an existing one has those and
+    whatever was added since. Interfaces named here keep NetBox's type; slice 2
+    sets the type only on the ones it creates.
+    """
+
+    #: name -> type
+    existing: Mapping[str, str | None] = field(default_factory=dict)
+    fexes: tuple[FEXType, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -17,6 +45,8 @@ class IngestInput:
     #: wasn't looked up (a dry run with --no-check) or isn't there; the device
     #: check reports the latter, so nothing is sent without it.
     device_type: DeviceTypeRecord | None = None
+    #: None when NetBox wasn't read (a dry run with --no-check).
+    interface_view: InterfaceView | None = None
 
     @property
     def driver(self) -> Driver:

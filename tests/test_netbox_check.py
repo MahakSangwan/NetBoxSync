@@ -9,6 +9,7 @@ from netboxsync.netbox import (
     CustomFieldRecord,
     DeviceRecord,
     DeviceTypeRecord,
+    InterfaceRecord,
     Ref,
     check_device_file,
 )
@@ -25,11 +26,17 @@ class FakeNetBox:
         devices: list[DeviceRecord] | None = None,
         device_types: list[DeviceTypeRecord] | None = None,
         custom_fields: list[CustomFieldRecord] | None = None,
+        templates: dict[int, dict[str, str]] | None = None,
+        interfaces: dict[int, list[InterfaceRecord]] | None = None,
     ) -> None:
         self.objects = objects
         self.device_list = devices or []
         self.type_list = device_types if device_types is not None else [NEXUS]
         self.custom_fields = custom_fields if custom_fields is not None else [CHASSIS_SERIAL]
+        #: device type id -> interface templates (name -> type)
+        self.templates = templates or {}
+        #: device id -> interfaces
+        self.interface_list = interfaces or {}
 
     def find(
         self, kind: Creatable, name: str, *, site_id: int | None = None, ignore_case: bool = False
@@ -75,6 +82,12 @@ class FakeNetBox:
 
     def custom_field(self, name: str) -> CustomFieldRecord | None:
         return next((cf for cf in self.custom_fields if cf.name == name), None)
+
+    def interface_templates(self, device_type_id: int) -> dict[str, str]:
+        return dict(self.templates.get(device_type_id, {}))
+
+    def interfaces(self, device_id: int) -> list[InterfaceRecord]:
+        return list(self.interface_list.get(device_id, []))
 
 
 #: The type of the conftest device, as import-types leaves it in NetBox.

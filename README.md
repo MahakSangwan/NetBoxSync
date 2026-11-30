@@ -58,7 +58,7 @@ uv run netboxsync import-types --dry-run        # device types the snapshots nee
 uv run netboxsync import-types                  # import them (write token)
 uv run netboxsync check   devices/sw1.yaml      # references, device identity, rack space
 uv run netboxsync ingest  devices/sw1.yaml --dry-run   # -> dryrun/*.json, nothing sent
-uv run netboxsync ingest  devices/sw1.yaml      # check, send through Diode, read back
+uv run netboxsync ingest  devices/sw1.yaml      # check; then per slice: send, read back
 ```
 
 `import-types` imports the model of every device's newest snapshot, or the
@@ -67,9 +67,9 @@ library at `--library-ref` (a commit; default the latest on master), caches it
 under `~/.cache/netboxsync`, and leaves types NetBox already has alone.
 
 `check` and `ingest` use the newest snapshot unless `--snapshot FILE` is
-given; without any snapshot, `check` checks the device file only. After
-sending, `ingest` waits up to `--verify-timeout` seconds (default 60) for
-NetBox to show the device as sent, and fails if it doesn't.
+given; without any snapshot, `check` checks the device file only. Slices (device, then interfaces) are sent one at a time: after each,
+`ingest` waits up to `--verify-timeout` seconds (default 60) for NetBox to
+show what was sent, and stops if it doesn't (D22).
 Snapshots, session logs and dry-run output are written under the current
 directory and are gitignored.
 

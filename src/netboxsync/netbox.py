@@ -79,6 +79,20 @@ class DeviceTypeRecord:
 
 
 @dataclass(frozen=True)
+class InterfaceRecord:
+    """A NetBox interface: what slice 2 sends and reads back."""
+
+    id: int
+    name: str
+    type: str | None
+    enabled: bool
+    mtu: int | None
+    description: str
+    #: The parent interface's name (sub-interfaces).
+    parent: str | None
+
+
+@dataclass(frozen=True)
 class CustomFieldRecord:
     name: str
     object_types: frozenset[str]
@@ -115,6 +129,14 @@ class NetBoxReader(Protocol):
         ...
 
     def custom_field(self, name: str) -> CustomFieldRecord | None: ...
+
+    def interface_templates(self, device_type_id: int) -> dict[str, str]:
+        """A device type's interface templates: name -> type."""
+        ...
+
+    def interfaces(self, device_id: int) -> list[InterfaceRecord]:
+        """A device's interfaces."""
+        ...
 
 
 def api_from_env(token_env: str) -> Any:
@@ -218,6 +240,20 @@ class PynetboxReader:
                 )
         return None
 
+    def interface_templates(self, device_type_id: int) -> dict[str, str]:
+        records = self._list(
+            "interface templates",
+            lambda: self._api.dcim.interface_templates.filter(device_type_id=device_type_id),
+        )
+        templates = [dict(r) for r in records]
+        return {t["name"]: _value(t.get("type")) for t in templates}
+
+    def interfaces(self, device_id: int) -> list[InterfaceRecord]:
+        records = self._list(
+            "interfaces", lambda: self._api.dcim.interfaces.filter(device_id=device_id)
+        )
+        return [_interface(dict(r)) for r in records]
+
     @staticmethod
     def _list(what: str, query: Callable[[], Any]) -> list[Any]:
         try:
@@ -265,6 +301,18 @@ def _device(data: dict[str, Any]) -> DeviceRecord:
         device_type_id=_nested(data.get("device_type"), "id"),
         device_type=_nested(data.get("device_type"), "model"),
         platform=_nested(data.get("platform")),
+    )
+
+
+def _interface(data: dict[str, Any]) -> InterfaceRecord:
+    return InterfaceRecord(
+        id=data["id"],
+        name=data["name"],
+        type=_value(data.get("type")),
+        enabled=bool(data.get("enabled", True)),
+        mtu=data.get("mtu"),
+        description=data.get("description") or "",
+        parent=_nested(data.get("parent")),
     )
 
 

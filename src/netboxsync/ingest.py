@@ -1,29 +1,93 @@
-"""Turning a snapshot into Diode entities, one slice at a time.
+"""Turning a snapshot into Diode entities, one slice at a time (D22).
 
-A slice is a function from the ingest input (device file, snapshot, device
-types) to entities. Slices are added here as they are agreed.
+A slice builds entities from the ingest input, checks what it can against
+NetBox beforehand, and reads NetBox back afterwards. Slices are sent one at a
+time, each read back before the next, because Diode doesn't promise to apply
+a request in order: an interface applied before its device would create a
+placeholder device.
 """
 
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
-from netboxsync import devices
-from netboxsync.inputs import IngestInput
+from netboxsync import devices, interfaces
+from netboxsync.config import DeviceFile
+from netboxsync.inputs import FEXType, IngestInput, InterfaceView
 from netboxsync.netbox import CheckReport, NetBoxReader
-
-Slice = Callable[[IngestInput], Sequence[Any]]
-
-#: In ingest order: later slices may refer to objects earlier ones created.
-SLICES: list[tuple[str, Slice]] = [("devices", devices.build)]
+from netboxsync.snapshot import GetterStatus, Snapshot
 
 
-def build_entities(inp: IngestInput) -> list[Any]:
-    entities: list[Any] = []
-    for _name, build in SLICES:
-        entities.extend(build(inp))
-    return entities
+@dataclass(frozen=True)
+class Slice:
+    name: str
+    build: Callable[[IngestInput], Sequence[Any]]
+    check: Callable[[IngestInput, NetBoxReader, CheckReport], None]
+    #: Reads NetBox back until it matches, or the timeout (seconds); returns
+    #: what still doesn't match.
+    verify: Callable[[IngestInput, NetBoxReader, float], list[str]]
+
+
+def _verify_device(inp: IngestInput, reader: NetBoxReader, timeout: float) -> list[str]:
+    result = devices.verify(inp, reader, timeout=timeout)
+    if result.device is None:
+        return [f"NetBox has no device with chassis serial {inp.facts.serial_number!r}"]
+    return [
+        f"device #{result.device.id} {key} is {have!r}, expected {want!r}"
+        for key, (want, have) in result.differences.items()
+    ]
+
+
+def _verify_interfaces(inp: IngestInput, reader: NetBoxReader, timeout: float) -> list[str]:
+    return interfaces.verify(inp, reader, timeout=timeout)
+
+
+#: In ingest order: later slices refer to objects earlier ones created.
+SLICES: list[Slice] = [
+    Slice("devices", devices.build, devices.check, _verify_device),
+    Slice("interfaces", interfaces.build, interfaces.check, _verify_interfaces),
+]
 
 
 def check_snapshot(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
     """The checks that need the device's own data, added to `report`."""
-    devices.check(inp, reader, report)
+    for s in SLICES:
+        s.check(inp, reader, report)
+
+
+def resolve(
+    device_file: DeviceFile, snapshot: Snapshot, reader: NetBoxReader | None
+) -> IngestInput:
+    """The ingest input, with what NetBox has (when there's a reader)."""
+    inp = IngestInput(device_file, snapshot)
+    if reader is None:
+        return inp
+    found = devices.netbox_device_types(inp, reader)
+    device_type = found[0] if len(found) == 1 else None
+
+    existing: dict[str, str | None] = {}
+    if device_type is not None:
+        existing.update(reader.interface_templates(device_type.id))
+    device = reader.devices(chassis_serial=inp.facts.serial_number)
+    if len(device) == 1:
+        existing.update({i.name: i.type for i in reader.interfaces(device[0].id)})
+
+    fexes = []
+    if snapshot.status("fexes") is GetterStatus.OK:
+        for fex in snapshot.get("fexes"):
+            types = [
+                t
+                for t in (reader.device_types(part_number=fex.model) if fex.model else [])
+                if t.manufacturer == inp.facts.vendor and t.part_number == fex.model
+            ]
+            if len(types) != 1:
+                fexes.append(FEXType(fex.fex_id, fex.model))
+                continue
+            ports = {
+                name: type_
+                for template, type_ in reader.interface_templates(types[0].id).items()
+                if (name := interfaces.fex_template_name(template, fex.fex_id))
+            }
+            fexes.append(FEXType(fex.fex_id, fex.model, found=True, ports=ports))
+    view = InterfaceView(existing=existing, fexes=tuple(fexes))
+    return IngestInput(device_file, snapshot, device_type, view)
