@@ -133,7 +133,9 @@ def test_prepare_keeps_what_netbox_has_and_lists_what_it_drops() -> None:
 
 def test_import_writes_the_type_and_its_templates() -> None:
     writer = FakeWriter()
-    report = import_types([("Cisco", "C9300-24P")], Source(definition()), empty_netbox(), writer)
+    report = import_types(
+        {("Cisco", "C9300-24P"): []}, Source(definition()), empty_netbox(), writer
+    )
     assert report.ok
     [(type_id, fields)] = writer.types.items()
     assert fields["manufacturer"] == 1
@@ -154,12 +156,12 @@ def test_import_writes_the_type_and_its_templates() -> None:
 
 def test_missing_manufacturer_is_created() -> None:
     writer = FakeWriter(manufacturers={})
-    import_types([("Cisco", "C9300-24P")], Source(definition()), empty_netbox(), writer)
+    import_types({("Cisco", "C9300-24P"): []}, Source(definition()), empty_netbox(), writer)
     assert writer.manufacturers == {"Cisco": 101}
 
 
 def test_dry_run_writes_nothing() -> None:
-    report = import_types([("Cisco", "C9300-24P")], Source(definition()), empty_netbox(), None)
+    report = import_types({("Cisco", "C9300-24P"): []}, Source(definition()), empty_netbox(), None)
     assert report.ok
     assert len(report.imported) == 1
 
@@ -167,7 +169,7 @@ def test_dry_run_writes_nothing() -> None:
 def test_type_in_netbox_is_left_alone() -> None:
     writer = FakeWriter()
     report = import_types(
-        [("Cisco", "N9K-C93180YC-EX")], Source(), FakeNetBox({}, device_types=[NEXUS]), writer
+        {("Cisco", "N9K-C93180YC-EX"): []}, Source(), FakeNetBox({}, device_types=[NEXUS]), writer
     )
     assert report.ok
     assert report.skipped == ["Cisco N9K-C93180YC-EX: already in NetBox as #50 'Nexus 93180YC-EX'"]
@@ -177,14 +179,16 @@ def test_type_in_netbox_is_left_alone() -> None:
 def test_type_in_netbox_without_interfaces_is_warned_about() -> None:
     bare = replace(NEXUS, interface_template_count=0)
     report = import_types(
-        [("Cisco", "N9K-C93180YC-EX")], Source(), FakeNetBox({}, device_types=[bare]), None
+        {("Cisco", "N9K-C93180YC-EX"): []}, Source(), FakeNetBox({}, device_types=[bare]), None
     )
     assert "has no interfaces" in report.warnings[0]
 
 
 def test_failed_templates_remove_the_type() -> None:
     writer = FakeWriter(fail="interface_templates")
-    report = import_types([("Cisco", "C9300-24P")], Source(definition()), empty_netbox(), writer)
+    report = import_types(
+        {("Cisco", "C9300-24P"): []}, Source(definition()), empty_netbox(), writer
+    )
     assert not report.ok
     assert "bad type" in report.errors[0]
     assert writer.deleted == list(writer.types)
@@ -193,17 +197,19 @@ def test_failed_templates_remove_the_type() -> None:
 def test_unknown_part_number_is_an_error_and_the_rest_continue() -> None:
     writer = FakeWriter()
     report = import_types(
-        [("Cisco", "NOPE"), ("Cisco", "C9300-24P")], Source(definition()), empty_netbox(), writer
+        {("Cisco", "NOPE"): ["sw2", "sw1"], ("Cisco", "C9300-24P"): ["sw3"]},
+        Source(definition()),
+        empty_netbox(),
+        writer,
     )
-    assert report.errors == ["Cisco part number 'NOPE' isn't in the library"]
+    assert report.errors == ["Cisco part number 'NOPE' isn't in the library (used by sw1, sw2)"]
     assert len(writer.types) == 1
 
 
-def test_each_type_is_imported_once() -> None:
-    writer = FakeWriter()
-    wanted = [("Cisco", "C9300-24P")] * 3
-    import_types(wanted, Source(definition()), empty_netbox(), writer)
-    assert len(writer.types) == 1
+def test_long_device_lists_are_cut_short() -> None:
+    devices = [f"sw{i:02}" for i in range(8)]
+    report = import_types({("Cisco", "NOPE"): devices}, Source(), empty_netbox(), None)
+    assert report.errors[0].endswith("(used by sw00, sw01, sw02, sw03, sw04 and 3 more)")
 
 
 # -- through the CLI -----------------------------------------------------------
@@ -248,6 +254,26 @@ def test_import_types_unknown_part_number_fails(
 ) -> None:
     assert cli.main(["import-types", "--part-number", "N9K-X"]) == cli.EXIT_FAILED
     assert "--local-types" in caplog.text
+    assert "used by" not in caplog.text
+
+
+def test_import_types_names_the_devices_of_a_missing_model(
+    cli_env: tuple[Path, FakeNetBox, FakeWriter],
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workdir, _, _ = cli_env
+    snapshot = make_snapshot()
+    for label in ("sw1", "sw2"):
+        write_snapshot(snapshot.model_copy(update={"device_label": label}), workdir / "snapshots")
+    library_without_nexus = {"1720.yaml": FILES["1720.yaml"]}
+    github = FakeGitHub(library_without_nexus)
+    monkeypatch.setattr(
+        cli, "Library", lambda ref, cache_dir: Library(ref, cache_dir=workdir / "c2", fetch=github)
+    )
+    assert cli.main(["import-types", "--dry-run"]) == cli.EXIT_FAILED
+    assert "'N9K-C93180YC-EX' isn't in the device type library" in caplog.text
+    assert "(used by sw1, sw2)" in caplog.text
 
 
 def test_import_types_without_snapshots_is_an_input_error(

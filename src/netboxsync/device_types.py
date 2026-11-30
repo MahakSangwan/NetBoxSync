@@ -12,6 +12,7 @@ A type whose import fails halfway is deleted again, so a retry starts clean.
 
 import logging
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -145,19 +146,37 @@ def slugify(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
 
 
+#: Devices named in a message before the rest are counted.
+MAX_DEVICES_SHOWN = 5
+
+
+def _used_by(devices: Sequence[str]) -> str:
+    """ " (used by sw1, sw2)", for errors and warnings; empty without devices."""
+    if not devices:
+        return ""
+    names = sorted(set(devices))
+    shown = ", ".join(names[:MAX_DEVICES_SHOWN])
+    if len(names) > MAX_DEVICES_SHOWN:
+        shown += f" and {len(names) - MAX_DEVICES_SHOWN} more"
+    return f" (used by {shown})"
+
+
 def import_types(
-    wanted: list[tuple[str, str]],
+    wanted: Mapping[tuple[str, str], Sequence[str]],
     source: TypeSource,
     reader: NetBoxReader,
     writer: NetBoxWriter | None,
 ) -> ImportReport:
     """Import each (manufacturer, part number) NetBox doesn't have yet.
 
-    With `writer` None nothing is written: the report says what would be.
+    `wanted` maps each to the devices (labels) that have it, named in errors
+    and warnings; empty for a part number asked for by hand. With `writer`
+    None nothing is written: the report says what would be.
     """
     report = ImportReport()
-    for manufacturer, part_number in sorted(set(wanted)):
+    for (manufacturer, part_number), devices in sorted(wanted.items()):
         what = f"{manufacturer} {part_number}"
+        who = _used_by(devices)
         existing = [
             t
             for t in reader.device_types(part_number=part_number)
@@ -167,7 +186,7 @@ def import_types(
             report.errors.append(
                 f"{what}: NetBox has {len(existing)} device types with this part number ("
                 + ", ".join(f"#{t.id} {t.model!r}" for t in existing)
-                + "); delete the extra ones"
+                + f"); delete the extra ones{who}"
             )
             continue
         if existing:
@@ -177,18 +196,19 @@ def import_types(
                 report.warnings.append(
                     f"{what}: NetBox's type #{t.id} {t.model!r} has no interfaces, so its "
                     "devices won't get any; if Diode created it, delete it (and its "
-                    "devices) and import again"
+                    f"devices) and import again{who}"
                 )
             continue
         try:
             prepared = prepare(source.find(manufacturer, part_number))
         except LibraryError as exc:
-            report.errors.append(str(exc))
+            report.errors.append(f"{exc}{who}")
             continue
         if prepared.dropped:
             report.warnings.append(
                 f"{what}: not imported from {prepared.definition.source}: "
                 + ", ".join(prepared.dropped)
+                + who
             )
         line = (
             f"{what}: {prepared.fields['model']!r} from {prepared.definition.source} "
@@ -200,7 +220,7 @@ def import_types(
         try:
             _write(prepared, writer)
         except NetBoxError as exc:
-            report.errors.append(f"{what}: {exc}")
+            report.errors.append(f"{what}: {exc}{who}")
             continue
         report.imported.append(line)
     return report

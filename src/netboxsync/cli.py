@@ -257,13 +257,16 @@ def _collect(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _wanted_types(args: argparse.Namespace) -> list[tuple[str, str]]:
-    """(manufacturer, part number) from --part-number, else from the latest snapshots."""
+def _wanted_types(args: argparse.Namespace) -> dict[tuple[str, str], list[str]]:
+    """(manufacturer, part number) -> the devices that have it.
+
+    From --part-number (no devices), else from each device's latest snapshot.
+    """
     if args.part_number:
-        return [(args.manufacturer, pn) for pn in args.part_number]
+        return {(args.manufacturer, pn): [] for pn in args.part_number}
     if not args.snapshot_dir.is_dir():
         raise ConfigError(f"{args.snapshot_dir}: no snapshots; collect first, or use --part-number")
-    wanted = []
+    wanted: dict[tuple[str, str], list[str]] = {}
     for folder in sorted(p for p in args.snapshot_dir.iterdir() if p.is_dir()):
         try:
             facts = read_snapshot(latest_snapshot_path(args.snapshot_dir, folder.name)).get("facts")
@@ -271,7 +274,7 @@ def _wanted_types(args: argparse.Namespace) -> list[tuple[str, str]]:
             log.warning("%s: skipped: %s", folder.name, exc)
             continue
         log.info("%s: %s %s", folder.name, facts.vendor, facts.model)
-        wanted.append((facts.vendor, facts.model))
+        wanted.setdefault((facts.vendor, facts.model), []).append(folder.name)
     if not wanted:
         raise ConfigError(f"{args.snapshot_dir}: no snapshots; collect first, or use --part-number")
     return wanted
