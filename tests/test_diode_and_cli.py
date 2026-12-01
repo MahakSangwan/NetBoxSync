@@ -8,7 +8,7 @@ from netboxlabs.diode.sdk.ingester import Entity, Site, Tag
 
 from netboxsync import cli, ingest, netbox
 from netboxsync.diode import TAG, DryRunIngester, IngestError, send, warn_if_tls_verify_skipped
-from netboxsync.netbox import InterfaceRecord, IPAddressRecord
+from netboxsync.netbox import InterfaceRecord, IPAddressRecord, VRFRecord
 from netboxsync.snapshot import write_snapshot
 from tests.test_devices import record
 from tests.test_netbox_check import NETBOX, FakeNetBox
@@ -200,8 +200,8 @@ def test_ingest_reads_the_device_back(
     rec = Applying(fake_netbox)
     monkeypatch.setattr(cli, "connect", lambda: rec)
     assert cli.main(["ingest", "sw1.yaml"]) == cli.EXIT_OK
-    # device, interfaces, addresses, primary IP: one request each, in order
-    assert [len(entities) for entities, _ in rec.calls] == [1, 3, 2, 1]
+    # device, interfaces, VRFs, addresses, primary IP: one request each, in order
+    assert [len(entities) for entities, _ in rec.calls] == [1, 3, 1, 2, 1]
 
 
 class Applying(RecordingIngester):
@@ -228,6 +228,11 @@ class Applying(RecordingIngester):
                         parent=i.parent.name if i.HasField("parent") else None,
                         lag=i.lag.name or None if i.HasField("lag") else None,
                     )
+                )
+            if entity.HasField("vrf"):
+                v = entity.vrf
+                self.netbox.vrf_list.append(
+                    VRFRecord(len(self.netbox.vrf_list) + 1, v.name, v.enforce_unique)
                 )
             if entity.HasField("ip_address"):
                 a = entity.ip_address

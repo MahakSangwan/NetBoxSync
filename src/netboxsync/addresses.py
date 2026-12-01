@@ -2,7 +2,9 @@
 
 Every address the device reports goes on its interface, through Diode. VRFs
 are one per name, shared by every device (a VRF without an RD is matched by
-name), and NX-OS's `default` VRF is NetBox's global table. IOS secondary
+name), and NX-OS's `default` VRF is NetBox's global table. They're sent in
+a slice of their own, before the addresses, with `enforce_unique` off: a
+shared address (D33) would be refused in a VRF that enforces unique space. IOS secondary
 addresses get role `secondary`. IPv6 link-local addresses are left out: they
 aren't routable, and a hand-set fe80::1 repeats on every interface.
 
@@ -32,7 +34,13 @@ from netboxlabs.diode.sdk.ingester import VRF, Device, Entity, Interface, IPAddr
 
 from netboxsync.diode import TAG
 from netboxsync.inputs import IngestInput
-from netboxsync.netbox import CheckReport, IPAddressRecord, NetBoxError, NetBoxReader
+from netboxsync.netbox import (
+    CheckReport,
+    IPAddressRecord,
+    NetBoxError,
+    NetBoxReader,
+    VRFRecord,
+)
 from netboxsync.netbox_write import NETBOX_WRITE_TOKEN_ENV, AddressWriter
 from netboxsync.snapshot import GetterStatus
 
@@ -105,6 +113,71 @@ def _ip(inp: IngestInput, a: PlannedAddress, *, tags: bool = True) -> Any:
 def build(inp: IngestInput) -> list[Any]:
     """Every address but the shared ones (D33), which Diode would move."""
     return [Entity(ip_address=_ip(inp, a)) for a in plan(inp) if not is_shared(inp, a)]
+
+
+# -- VRFs (D33) --------------------------------------------------------------
+
+
+def vrf_names(inp: IngestInput) -> list[str]:
+    return sorted({a.vrf for a in plan(inp) if a.vrf})
+
+
+def build_vrfs(inp: IngestInput) -> list[Any]:
+    """Every VRF the addresses use, created or updated with enforce_unique off.
+
+    No tag: VRFs are shared by every device, not this project's own (D17).
+    """
+    return [Entity(vrf=VRF(name=name, enforce_unique=False)) for name in vrf_names(inp)]
+
+
+def _check_vrfs(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
+    names = vrf_names(inp)
+    if not names:
+        return
+    found: dict[str, list[VRFRecord]] = {}
+    for v in reader.vrfs(names):
+        found.setdefault(v.name, []).append(v)
+    new = [n for n in names if n not in found]
+    several = [n for n in names if len(found.get(n, [])) > 1]
+    turned_off = [n for n in names if len(found.get(n, [])) == 1 and found[n][0].enforce_unique]
+    for name in several:
+        report.errors.append(
+            f"NetBox has {len(found[name])} VRFs named {name!r}: VRFs are one per name (D32)"
+        )
+    report.updates.append(f"VRFs (shared by name): {', '.join(names)}")
+    if new:
+        report.creates.append(f"VRF(s) {', '.join(new)}, enforce_unique off (D33)")
+    if turned_off:
+        report.updates.append(f"VRF(s) {', '.join(turned_off)}: enforce_unique turned off (D33)")
+
+
+def verify_vrfs(
+    inp: IngestInput,
+    reader: NetBoxReader,
+    *,
+    timeout: float = 60.0,
+    interval: float = 3.0,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> list[str]:
+    names = vrf_names(inp)
+    if not names:
+        return []
+
+    def compare() -> list[str]:
+        found: dict[str, list[VRFRecord]] = {}
+        for v in reader.vrfs(names):
+            found.setdefault(v.name, []).append(v)
+        problems = []
+        for name in names:
+            vrfs = found.get(name, [])
+            if len(vrfs) != 1:
+                problems.append(f"VRF {name!r}: {len(vrfs)} in NetBox, expected 1")
+            elif vrfs[0].enforce_unique:
+                problems.append(f"VRF {name!r} still has enforce_unique on")
+        return problems
+
+    return _poll(compare, timeout, interval, sleep, clock)
 
 
 # -- shared addresses (D33) ------------------------------------------------
@@ -291,9 +364,7 @@ def check(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
             report.errors.append(
                 f"shared addresses are written with {NETBOX_WRITE_TOKEN_ENV}, which isn't set"
             )
-    vrfs = sorted({a.vrf for a in planned if a.vrf})
-    if vrfs:
-        report.updates.append(f"VRFs (shared by name, created if missing): {', '.join(vrfs)}")
+    _check_vrfs(inp, reader, report)
 
     if device_id is not None:
         wanted = {(a.host, a.vrf) for a in planned}

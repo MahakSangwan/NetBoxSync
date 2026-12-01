@@ -55,6 +55,10 @@ def _verify_addresses(inp: IngestInput, reader: NetBoxReader, timeout: float) ->
     return addresses.verify(inp, reader, timeout=timeout)
 
 
+def _verify_vrfs(inp: IngestInput, reader: NetBoxReader, timeout: float) -> list[str]:
+    return addresses.verify_vrfs(inp, reader, timeout=timeout)
+
+
 def _verify_shared(inp: IngestInput, reader: NetBoxReader, timeout: float) -> list[str]:
     return addresses.verify(inp, reader, timeout=timeout, shared=True)
 
@@ -75,6 +79,8 @@ def _checked_with_addresses(inp: IngestInput, reader: NetBoxReader, report: Chec
 SLICES: list[Slice] = [
     Slice("devices", devices.build, devices.check, _verify_device),
     Slice("interfaces", interfaces.build, interfaces.check, _verify_interfaces),
+    # Before any address: a VRF that enforces unique space refuses a shared one.
+    Slice("VRFs", addresses.build_vrfs, _checked_with_addresses, _verify_vrfs),
     # Never through Diode, which would move the other device's copy (D33).
     Slice(
         "shared IP addresses",

@@ -8,7 +8,13 @@ from netsdk.core import IPAddress
 
 from netboxsync import addresses, ingest
 from netboxsync.inputs import IngestInput
-from netboxsync.netbox import CheckReport, InterfaceRecord, IPAddressRecord, NetBoxError
+from netboxsync.netbox import (
+    CheckReport,
+    InterfaceRecord,
+    IPAddressRecord,
+    NetBoxError,
+    VRFRecord,
+)
 from netboxsync.netbox_write import NETBOX_WRITE_TOKEN_ENV
 from netboxsync.snapshot import GetterResult, GetterStatus, Snapshot, dump_result
 from tests.conftest import device_file
@@ -104,10 +110,10 @@ def test_failed_getter_skips_both_slices() -> None:
 def test_new_and_known_addresses() -> None:
     report = run_check(make_input(), [on("10.1.0.1/24")])
     assert report.ok
-    assert report.creates == ["3 IP address(es)"]
+    assert report.creates == ["3 IP address(es)", "VRF(s) management, enforce_unique off (D33)"]
     assert report.updates == [
         "1 IP address(es) already in NetBox",
-        "VRFs (shared by name, created if missing): management",
+        "VRFs (shared by name): management",
         "primary IP: 10.0.0.5/24, 2001:db8::5/64 on mgmt0",
     ]
 
@@ -251,6 +257,7 @@ def test_slices_run_in_order() -> None:
     assert [s.name for s in ingest.SLICES] == [
         "devices",
         "interfaces",
+        "VRFs",
         "shared IP addresses",
         "IP addresses",
         "primary IP",
@@ -461,3 +468,35 @@ def test_verify_splits_shared_from_the_rest() -> None:
         "address 10.0.0.5/24 (management) isn't on the device",
         "address 2001:db8::5/64 (management) isn't on the device",
     ]
+
+
+# -- VRFs (D33) ----------------------------------------------------------------
+
+
+def test_vrfs_are_sent_with_enforce_unique_off() -> None:
+    [entity] = addresses.build_vrfs(make_input())
+    assert entity.vrf.name == "management"
+    assert entity.vrf.HasField("enforce_unique")  # false is sent, not left unset
+    assert entity.vrf.enforce_unique is False
+    assert not entity.vrf.tags
+
+
+def test_check_reports_vrfs_to_turn_off_and_duplicates() -> None:
+    report = run_check(make_input(), vrfs=[VRFRecord(3, "management", True)])
+    assert "VRF(s) management: enforce_unique turned off (D33)" in report.updates
+    assert report.ok
+    two = [VRFRecord(3, "management", False), VRFRecord(4, "management", False)]
+    report = run_check(make_input(), vrfs=two)
+    assert "NetBox has 2 VRFs named 'management': VRFs are one per name (D32)" in report.errors
+
+
+def test_verify_vrfs() -> None:
+    def verify(*vrfs: VRFRecord) -> list[str]:
+        reader = FakeNetBox(NETBOX.objects, vrfs=list(vrfs))
+        return addresses.verify_vrfs(make_input(), reader, timeout=0)
+
+    assert verify(VRFRecord(3, "management", False)) == []
+    assert verify(VRFRecord(3, "management", True)) == [
+        "VRF 'management' still has enforce_unique on"
+    ]
+    assert verify() == ["VRF 'management': 0 in NetBox, expected 1"]

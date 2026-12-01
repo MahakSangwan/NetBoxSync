@@ -115,6 +115,13 @@ class IPAddressRecord:
 
 
 @dataclass(frozen=True)
+class VRFRecord:
+    id: int
+    name: str
+    enforce_unique: bool
+
+
+@dataclass(frozen=True)
 class CustomFieldRecord:
     name: str
     object_types: frozenset[str]
@@ -164,6 +171,10 @@ class NetBoxReader(Protocol):
         self, *, addresses: Sequence[str] | None = None, device_id: int | None = None
     ) -> list[IPAddressRecord]:
         """IP addresses with any of these host addresses (any mask, any VRF), or on a device."""
+        ...
+
+    def vrfs(self, names: Sequence[str]) -> list[VRFRecord]:
+        """VRFs with any of these names (exact)."""
         ...
 
 
@@ -305,6 +316,19 @@ class PynetboxReader:
             )
             found.extend(_ip_address(dict(r)) for r in records)
         return found
+
+    def vrfs(self, names: Sequence[str]) -> list[VRFRecord]:
+        if not names:
+            return []
+        records = self._list("VRFs", partial(self._api.ipam.vrfs.filter, name=list(names)))
+        return [
+            VRFRecord(
+                id=r["id"],
+                name=r["name"],
+                enforce_unique=bool(r.get("enforce_unique")),
+            )
+            for r in (dict(x) for x in records)
+        ]
 
     @staticmethod
     def _list(what: str, query: Callable[[], Any]) -> list[Any]:

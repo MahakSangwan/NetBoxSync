@@ -13,6 +13,7 @@ from netboxsync.netbox import (
     InterfaceRecord,
     IPAddressRecord,
     Ref,
+    VRFRecord,
     check_device_file,
 )
 from tests.conftest import device_file
@@ -31,6 +32,7 @@ class FakeNetBox:
         templates: dict[int, dict[str, str]] | None = None,
         interfaces: dict[int, list[InterfaceRecord]] | None = None,
         ip_addresses: list[IPAddressRecord] | None = None,
+        vrfs: list[VRFRecord] | None = None,
     ) -> None:
         self.objects = objects
         self.device_list = devices or []
@@ -41,6 +43,7 @@ class FakeNetBox:
         #: device id -> interfaces
         self.interface_list = interfaces or {}
         self.ip_list = ip_addresses or []
+        self.vrf_list = vrfs or []
 
     def find(
         self, kind: Creatable, name: str, *, site_id: int | None = None, ignore_case: bool = False
@@ -102,6 +105,9 @@ class FakeNetBox:
             if (addresses is None or r.address.split("/")[0] in addresses)
             and (device_id is None or r.device_id == device_id)
         ]
+
+    def vrfs(self, names: Sequence[str]) -> list[VRFRecord]:
+        return [v for v in self.vrf_list if v.name in names]
 
 
 #: The type of the conftest device, as import-types leaves it in NetBox.
