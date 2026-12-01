@@ -6,7 +6,7 @@ from typing import Any
 
 from netboxsync.config import DeviceFile
 from netboxsync.drivers import DRIVERS, Driver
-from netboxsync.netbox import DeviceTypeRecord
+from netboxsync.netbox import DeviceTypeRecord, InterfaceRecord, VLANRecord
 from netboxsync.snapshot import Snapshot
 
 
@@ -38,6 +38,8 @@ class InterfaceView:
     current: Mapping[str, str | None] = field(default_factory=dict)
     #: Of those, the LAG members: name -> port-channel.
     current_lags: Mapping[str, str] = field(default_factory=dict)
+    #: The same interfaces as NetBox has them, for slice 5 (switchports).
+    records: Mapping[str, InterfaceRecord] = field(default_factory=dict)
     fexes: tuple[FEXType, ...] = ()
 
 
@@ -54,6 +56,9 @@ class IngestInput:
     #: Addresses (host, VRF) NetBox also has on a device this one shares
     #: addresses with (D33): written through the NetBox API, not Diode.
     shared_addresses: frozenset[tuple[str, str | None]] = frozenset()
+    #: The VLANs NetBox has at the device's site; None when NetBox wasn't read
+    #: or the site doesn't exist yet.
+    site_vlans: tuple[VLANRecord, ...] | None = None
 
     @property
     def driver(self) -> Driver:

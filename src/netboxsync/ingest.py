@@ -14,8 +14,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from netboxsync import addresses, devices, interfaces, macs
-from netboxsync.config import DeviceFile
+from netboxsync import addresses, devices, interfaces, macs, vlans
+from netboxsync.config import Creatable, DeviceFile
 from netboxsync.inputs import FEXType, IngestInput, InterfaceView
 from netboxsync.netbox import CheckReport, NetBoxReader
 from netboxsync.netbox_write import AddressWriter
@@ -67,6 +67,18 @@ def _checked_with_macs(inp: IngestInput, reader: NetBoxReader, report: CheckRepo
     """The primary MACs are checked with the MAC addresses."""
 
 
+def _verify_vlans(inp: IngestInput, reader: NetBoxReader, timeout: float) -> list[str]:
+    return vlans.verify_vlans(inp, reader, timeout=timeout)
+
+
+def _verify_ports(inp: IngestInput, reader: NetBoxReader, timeout: float) -> list[str]:
+    return vlans.verify_ports(inp, reader, timeout=timeout)
+
+
+def _checked_with_vlans(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
+    """The switchports are checked with the VLANs (they need the same list)."""
+
+
 def _verify_vrfs(inp: IngestInput, reader: NetBoxReader, timeout: float) -> list[str]:
     return addresses.verify_vrfs(inp, reader, timeout=timeout)
 
@@ -94,6 +106,9 @@ SLICES: list[Slice] = [
     Slice("MAC addresses", macs.build, macs.check, _verify_macs),
     # NetBox only takes a primary MAC already assigned to the interface.
     Slice("primary MACs", macs.build_primary, _checked_with_macs, _verify_primary_macs),
+    Slice("VLANs", vlans.build_vlans, vlans.check_vlans, _verify_vlans),
+    # The VLANs must exist before a switchport refers to them (D22).
+    Slice("switchports", vlans.build_ports, _checked_with_vlans, _verify_ports),
     # Before any address: a VRF that enforces unique space refuses a shared one.
     Slice("VRFs", addresses.build_vrfs, _checked_with_addresses, _verify_vrfs),
     # Never through Diode, which would move the other device's copy (D33).
@@ -149,12 +164,19 @@ def resolve(
             }
             fexes.append(FEXType(fex.fex_id, fex.model, found=True, ports=ports))
     view = InterfaceView(
-        templates=templates, current=current, current_lags=current_lags, fexes=tuple(fexes)
+        templates=templates,
+        current=current,
+        current_lags=current_lags,
+        records={i.name: i for i in present},
+        fexes=tuple(fexes),
     )
+    sites = reader.find(Creatable.SITE, device_file.site)
+    site_vlans = tuple(reader.vlans(sites[0].id)) if len(sites) == 1 else None
     return IngestInput(
         device_file,
         snapshot,
         device_type,
         view,
         shared_addresses=addresses.find_shared(inp, reader),
+        site_vlans=site_vlans,
     )

@@ -100,6 +100,10 @@ class InterfaceRecord:
     lag: str | None = None
     #: Its primary MAC address, upper case.
     primary_mac: str | None = None
+    #: 802.1Q mode (access, tagged, tagged-all) and VLANs, by VID.
+    mode: str | None = None
+    untagged_vlan: int | None = None
+    tagged_vlans: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -123,6 +127,15 @@ class MACAddressRecord:
     mac: str
     #: The interface it's assigned to, if it's on a device interface.
     interface: str | None
+
+
+@dataclass(frozen=True)
+class VLANRecord:
+    id: int
+    vid: int
+    name: str
+    #: VLAN group name, if it's in one.
+    group: str | None
 
 
 @dataclass(frozen=True)
@@ -190,6 +203,10 @@ class NetBoxReader(Protocol):
 
     def mac_addresses(self, device_id: int) -> list[MACAddressRecord]:
         """The MAC addresses on a device's interfaces."""
+        ...
+
+    def vlans(self, site_id: int) -> list[VLANRecord]:
+        """The VLANs assigned to a site."""
         ...
 
 
@@ -345,6 +362,13 @@ class PynetboxReader:
             for r in (dict(x) for x in records)
         ]
 
+    def vlans(self, site_id: int) -> list[VLANRecord]:
+        records = self._list("VLANs", partial(self._api.ipam.vlans.filter, site_id=site_id))
+        return [
+            VLANRecord(id=r["id"], vid=r["vid"], name=r["name"], group=_nested(r.get("group")))
+            for r in (dict(x) for x in records)
+        ]
+
     def mac_addresses(self, device_id: int) -> list[MACAddressRecord]:
         records = self._list(
             "MAC addresses", partial(self._api.dcim.mac_addresses.filter, device_id=device_id)
@@ -442,6 +466,9 @@ def _interface(data: dict[str, Any]) -> InterfaceRecord:
         parent=_nested(data.get("parent")),
         lag=_nested(data.get("lag")),
         primary_mac=_nested(data.get("primary_mac_address"), "mac_address"),
+        mode=_value(data.get("mode")) or None,
+        untagged_vlan=_nested(data.get("untagged_vlan"), "vid"),
+        tagged_vlans=tuple(sorted(v["vid"] for v in data.get("tagged_vlans") or [])),
     )
 
 

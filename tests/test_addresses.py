@@ -259,6 +259,8 @@ def test_slices_run_in_order() -> None:
         "interfaces",
         "MAC addresses",
         "primary MACs",
+        "VLANs",
+        "switchports",
         "VRFs",
         "shared IP addresses",
         "IP addresses",
