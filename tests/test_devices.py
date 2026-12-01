@@ -160,7 +160,8 @@ def test_device_type_must_be_in_netbox() -> None:
     assert not report.ok
     assert report.errors == [
         f"device type Cisco {MODEL!r} isn't in NetBox (looked up by part number); "
-        "import it first: netboxsync import-types"
+        "ingest imports it (import-types on its own), but not on a dry run or when the import "
+        "failed"
     ]
 
 

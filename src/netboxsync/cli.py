@@ -1,13 +1,21 @@
 """Command line: ping, check, collect, import-types, ingest.
 
-Exit status: 0 success, 1 the run failed, 2 bad input (files or arguments).
+`ingest` onboards one or more devices end to end (D36): collect, import
+device types, then check and ingest each device in turn.
+
+Exit status: 0 success, 1 the run failed (for any device), 2 bad input
+(files or arguments).
 """
 
 import argparse
 import logging
+import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
+from typing import TextIO
 
 from netboxsync import __version__, ingest
 from netboxsync.collect import CollectError, collect, open_device
@@ -41,6 +49,28 @@ EXIT_OK, EXIT_FAILED, EXIT_INPUT = 0, 1, 2
 
 #: Read-back differences logged per slice before the rest are counted.
 MAX_PROBLEMS = 20
+#: Local device types used by default when this directory exists (D36).
+LOCAL_TYPES_DIR = "device-types"
+
+LOG_FORMAT = "%(asctime)s %(levelname)-7s %(name)s: %(message)s"
+YELLOW, RED, RESET = "\033[33m", "\033[31m", "\033[0m"
+
+
+class ColourFormatter(logging.Formatter):
+    """Warnings yellow, errors red (D36)."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        line = super().format(record)
+        if record.levelno >= logging.ERROR:
+            return f"{RED}{line}{RESET}"
+        if record.levelno >= logging.WARNING:
+            return f"{YELLOW}{line}{RESET}"
+        return line
+
+
+def use_colour(stream: TextIO) -> bool:
+    """Only on a terminal, and never with NO_COLOR set (no-color.org)."""
+    return not os.environ.get("NO_COLOR") and stream.isatty()
 
 
 def device_label(path: Path) -> str:
@@ -90,21 +120,40 @@ def _parser() -> argparse.ArgumentParser:
         "--library-ref",
         help="library commit (or branch) to use; default: the latest on master",
     )
-    p.add_argument(
-        "--local-types",
-        type=Path,
-        help="directory of device type files in the library's format; they win over the library",
-    )
-    p.add_argument(
-        "--library-cache", type=Path, help="download cache (default: ~/.cache/netboxsync)"
-    )
+    _type_args(p)
     p.add_argument(
         "--dry-run", action="store_true", help="say what would be imported, write nothing"
     )
 
-    p = sub.add_parser("ingest", help="send a snapshot to NetBox through Diode")
-    p.add_argument("device_file", type=Path)
-    _snapshot_args(p)
+    p = sub.add_parser(
+        "ingest",
+        help="onboard devices: collect, import device types, check, and send to NetBox (D36)",
+    )
+    p.add_argument(
+        "device_files",
+        type=Path,
+        nargs="+",
+        metavar="DEVICE_FILE_OR_DIR",
+        help="device files, run in the order given, or directories of them (alphabetical)",
+    )
+    p.add_argument(
+        "--snapshot",
+        default="latest",
+        help="with --no-collect and one device: snapshot file, or 'latest' (default)",
+    )
+    p.add_argument("--snapshot-dir", type=Path, default=Path("snapshots"))
+    p.add_argument(
+        "--no-collect",
+        action="store_true",
+        help="don't connect to the devices; use their latest snapshots",
+    )
+    p.add_argument("--workers", type=int, default=1, help="devices collected at once (default 1)")
+    p.add_argument("--session-log-dir", type=Path, default=Path("session_logs"))
+    p.add_argument(
+        "--library-ref",
+        help="device type library commit (or branch); default: the latest on master",
+    )
+    _type_args(p)
     p.add_argument(
         "--verify-timeout",
         type=float,
@@ -121,6 +170,18 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _type_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--local-types",
+        type=Path,
+        help="directory of device type files in the library's format; they win over the "
+        f"library (default: ./{LOCAL_TYPES_DIR} if it exists)",
+    )
+    p.add_argument(
+        "--library-cache", type=Path, help="download cache (default: ~/.cache/netboxsync)"
+    )
+
+
 def _snapshot_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--snapshot", default="latest", help="snapshot file, or 'latest' (default) for the newest"
@@ -132,12 +193,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     # Before any Diode client exists: DiodeClient calls logging.basicConfig()
     # itself, which is a no-op once the root logger has a handler.
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
-        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(
+        ColourFormatter(LOG_FORMAT) if use_colour(sys.stderr) else logging.Formatter(LOG_FORMAT)
     )
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, handlers=[handler])
     if args.command == "ingest" and args.no_check and not args.dry_run:
         log.error("--no-check is only allowed with --dry-run: nothing is sent unchecked")
+        return EXIT_INPUT
+    if args.command == "ingest" and args.workers < 1:
+        log.error("--workers must be at least 1")
         return EXIT_INPUT
     try:
         match args.command:
@@ -251,44 +316,51 @@ def _collect(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _wanted_types(args: argparse.Namespace) -> dict[tuple[str, str], list[str]]:
-    """(manufacturer, part number) -> the devices that have it.
-
-    From --part-number (no devices), else from each device's latest snapshot.
-    """
-    if args.part_number:
-        return {(args.manufacturer, pn): [] for pn in args.part_number}
-    if not args.snapshot_dir.is_dir():
-        raise ConfigError(f"{args.snapshot_dir}: no snapshots; collect first, or use --part-number")
+def wanted_types(snapshots: Mapping[str, Snapshot]) -> dict[tuple[str, str], list[str]]:
+    """(manufacturer, part number) -> the devices (and FEXes) that have it."""
     wanted: dict[tuple[str, str], list[str]] = {}
-    for folder in sorted(p for p in args.snapshot_dir.iterdir() if p.is_dir()):
-        try:
-            facts = read_snapshot(latest_snapshot_path(args.snapshot_dir, folder.name)).get("facts")
-        except SnapshotError as exc:
-            log.warning("%s: skipped: %s", folder.name, exc)
-            continue
-        log.info("%s: %s %s", folder.name, facts.vendor, facts.model)
-        wanted.setdefault((facts.vendor, facts.model), []).append(folder.name)
-        for fex_id, model in _fex_models(args.snapshot_dir, folder.name):
-            # A FEX's ports take their types from its own device type (D30).
-            wanted.setdefault((facts.vendor, model), []).append(f"{folder.name} FEX {fex_id}")
-    if not wanted:
-        raise ConfigError(f"{args.snapshot_dir}: no snapshots; collect first, or use --part-number")
+    for label, snapshot in snapshots.items():
+        facts = snapshot.get("facts")
+        log.info("%s: %s %s", label, facts.vendor, facts.model)
+        wanted.setdefault((facts.vendor, facts.model), []).append(label)
+        if snapshot.status("fexes") is GetterStatus.OK:
+            for fex in snapshot.get("fexes"):
+                if fex.model:
+                    # A FEX's ports take their types from its own device type (D30).
+                    wanted.setdefault((facts.vendor, fex.model), []).append(
+                        f"{label} FEX {fex.fex_id}"
+                    )
     return wanted
 
 
-def _fex_models(snapshot_dir: Path, label: str) -> list[tuple[int, str]]:
-    snapshot = read_snapshot(latest_snapshot_path(snapshot_dir, label))
-    if snapshot.status("fexes") is not GetterStatus.OK:
-        return []
-    return [(f.fex_id, f.model) for f in snapshot.get("fexes") if f.model]
+def _latest_snapshots(snapshot_dir: Path) -> dict[str, Snapshot]:
+    """Each device's newest snapshot under `snapshot_dir`."""
+    found = {}
+    for folder in sorted(p for p in snapshot_dir.iterdir() if p.is_dir()):
+        try:
+            found[folder.name] = read_snapshot(latest_snapshot_path(snapshot_dir, folder.name))
+        except SnapshotError as exc:
+            log.warning("%s: skipped: %s", folder.name, exc)
+    return found
 
 
-def _import_types(args: argparse.Namespace) -> int:
-    wanted = _wanted_types(args)
-    local = load_local_types(args.local_types) if args.local_types else []
+def _local_types_dir(args: argparse.Namespace) -> Path | None:
+    if args.local_types is not None:
+        return Path(args.local_types)
+    default = Path(LOCAL_TYPES_DIR)
+    if default.is_dir():
+        log.info("using local device types in ./%s", LOCAL_TYPES_DIR)
+        return default
+    return None
+
+
+def _run_import(
+    args: argparse.Namespace, wanted: dict[tuple[str, str], list[str]], reader: NetBoxReader
+) -> bool:
+    """Import what NetBox lacks; logs the outcome and returns whether it worked."""
+    local_dir = _local_types_dir(args)
+    local = load_local_types(local_dir) if local_dir else []
     source = TypeSource(Library(args.library_ref, cache_dir=args.library_cache), local)
-    reader = PynetboxReader.from_env()
     writer = None if args.dry_run else PynetboxWriter.from_env()
     report = import_types(wanted, source, reader, writer)
     for line in report.skipped:
@@ -301,20 +373,199 @@ def _import_types(args: argparse.Namespace) -> int:
         log.error("%s", line)
     if not report.ok:
         log.error("import-types failed (%d errors)", len(report.errors))
-        return EXIT_FAILED
-    return EXIT_OK
+    return report.ok
+
+
+def _import_types(args: argparse.Namespace) -> int:
+    if args.part_number:
+        wanted: dict[tuple[str, str], list[str]] = {
+            (args.manufacturer, pn): [] for pn in args.part_number
+        }
+    else:
+        if not args.snapshot_dir.is_dir():
+            raise ConfigError(
+                f"{args.snapshot_dir}: no snapshots; collect first, or use --part-number"
+            )
+        wanted = wanted_types(_latest_snapshots(args.snapshot_dir))
+        if not wanted:
+            raise ConfigError(
+                f"{args.snapshot_dir}: no snapshots; collect first, or use --part-number"
+            )
+    return EXIT_OK if _run_import(args, wanted, PynetboxReader.from_env()) else EXIT_FAILED
+
+
+# -- ingest (D36) ------------------------------------------------------------
+
+
+@dataclass
+class DeviceRun:
+    """One device's progress through an ingest run."""
+
+    label: str
+    path: Path
+    device_file: DeviceFile | None = None
+    snapshot_path: Path | None = None
+    snapshot: Snapshot | None = None
+    #: The step it failed at; None while it hasn't failed.
+    failed_at: str | None = None
+    exit_code: int = EXIT_OK
+    done: bool = False
+    warnings: int = 0
+    errors: int = 0
+
+    def fail(self, step: str, code: int = EXIT_FAILED) -> None:
+        self.failed_at, self.exit_code = step, code
+
+    @property
+    def ok(self) -> bool:
+        return self.failed_at is None
+
+
+def device_paths(paths: Sequence[Path]) -> list[Path]:
+    """Files as given, in order; a directory's *.yaml / *.yml files alphabetically."""
+    found: list[Path] = []
+    for path in paths:
+        if path.is_dir():
+            files = sorted(p for p in path.iterdir() if p.suffix in (".yaml", ".yml"))
+            if not files:
+                raise ConfigError(f"{path}: no device files (*.yaml) in it")
+            found.extend(files)
+        elif path.is_file():
+            found.append(path)
+        else:
+            raise ConfigError(f"{path}: no such file or directory")
+    labels: dict[str, Path] = {}
+    for path in found:
+        other = labels.setdefault(device_label(path), path)
+        if other != path:
+            raise ConfigError(
+                f"{other} and {path} are both device {device_label(path)!r}; "
+                "a device is named after its file"
+            )
+    return list(dict.fromkeys(found))
+
+
+class _Tally(logging.Handler):
+    """Counts each device's warnings and errors, for the summary."""
+
+    def __init__(self, runs: Mapping[str, DeviceRun]) -> None:
+        super().__init__(logging.WARNING)
+        self.runs = runs
+
+    def emit(self, record: logging.LogRecord) -> None:
+        label = record.args[0] if isinstance(record.args, tuple) and record.args else None
+        run = self.runs.get(label) if isinstance(label, str) else None
+        if run is None:
+            return
+        if record.levelno >= logging.ERROR:
+            run.errors += 1
+        else:
+            run.warnings += 1
+
+
+def _collect_one(run: DeviceRun, args: argparse.Namespace) -> None:
+    assert run.device_file is not None
+    try:
+        device = open_device(run.device_file, args.session_log_dir)
+        snapshot = collect(device, DRIVERS[run.device_file.driver], run.label)
+        run.snapshot_path = write_snapshot(snapshot, args.snapshot_dir)
+    except Exception as exc:  # one device's failure doesn't stop the rest (D36)
+        log.error("%s: collect failed: %s", run.label, exc)
+        log.debug("%s: collect traceback", run.label, exc_info=True)
+        run.fail("collect")
+        return
+    run.snapshot = snapshot
+    log.info("%s: snapshot written to %s", run.label, run.snapshot_path)
+    failed = [n for n, r in snapshot.getters.items() if r.status is GetterStatus.ERROR]
+    if failed:
+        log.warning("%s: getters that failed: %s", run.label, ", ".join(failed))
 
 
 def _ingest(args: argparse.Namespace) -> int:
-    device_file = load_device_file(args.device_file)
-    label = device_label(args.device_file)
-    path, snapshot = _snapshot(args, device_file, label)
+    paths = device_paths(args.device_files)
+    if args.snapshot != "latest" and (len(paths) != 1 or not args.no_collect):
+        raise ConfigError("--snapshot FILE needs --no-collect and exactly one device file")
+    runs = {device_label(p): DeviceRun(device_label(p), p) for p in paths}
+    tally = _Tally(runs)
+    logging.getLogger().addHandler(tally)
+    try:
+        _run_ingest(args, list(runs.values()))
+    finally:
+        logging.getLogger().removeHandler(tally)
+    return _summary(list(runs.values()))
+
+
+def _run_ingest(args: argparse.Namespace, runs: list[DeviceRun]) -> None:
+    for run in runs:
+        try:
+            run.device_file = load_device_file(run.path)
+        except ConfigError as exc:
+            log.error("%s: %s", run.label, exc)
+            run.fail("device file", EXIT_INPUT)
+
+    if args.no_collect:
+        for run in (r for r in runs if r.ok):
+            assert run.device_file is not None
+            try:
+                run.snapshot_path, run.snapshot = _snapshot(args, run.device_file, run.label)
+            except SnapshotError as exc:
+                log.error("%s: %s", run.label, exc)
+                run.fail("snapshot")
+    else:
+        todo = [r for r in runs if r.ok]
+        log.info("collecting %d device(s), %d at a time", len(todo), args.workers)
+        with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            list(pool.map(lambda r: _collect_one(r, args), todo))
+
     reader = None if args.no_check else PynetboxReader.from_env()
-    inp = resolve(device_file, snapshot, reader)
-    if reader is not None and _check(device_file, label, inp, reader) != EXIT_OK:
-        return EXIT_FAILED
+    ready = [r for r in runs if r.ok]
+    if reader is not None and ready:
+        snapshots = {r.label: r.snapshot for r in ready if r.snapshot is not None}
+        try:
+            _run_import(args, wanted_types(snapshots), reader)
+        except (LibraryError, NetBoxError, ConfigError) as exc:
+            # A device whose type is still missing fails its own check (D36).
+            log.error("import-types failed: %s", exc)
 
     run_id = new_run_id()
+    for run in ready:
+        try:
+            run.done = _ingest_one(args, run, reader, run_id)
+        except (NetBoxError, IngestError) as exc:
+            log.error("%s: %s", run.label, exc)
+            run.fail("ingest")
+            continue
+        if not run.done:
+            run.fail(run.failed_at or "ingest")
+
+
+def _summary(runs: list[DeviceRun]) -> int:
+    log.info("summary: %d device(s)", len(runs))
+    for run in runs:
+        counts = f"{run.errors} error(s), {run.warnings} warning(s)"
+        if run.ok:
+            log.info("  %-24s ingested (%s)", run.label, counts)
+        else:
+            log.error("  %-24s failed at %s (%s)", run.label, run.failed_at, counts)
+    failed = [r for r in runs if not r.ok]
+    if failed:
+        log.error("%d of %d device(s) failed", len(failed), len(runs))
+    return max((r.exit_code for r in runs), default=EXIT_OK)
+
+
+def _ingest_one(
+    args: argparse.Namespace, run: DeviceRun, reader: NetBoxReader | None, run_id: str
+) -> bool:
+    """Check one device, then send it slice by slice; False when it stopped."""
+    assert run.device_file is not None
+    assert run.snapshot is not None
+    assert run.snapshot_path is not None
+    label, path = run.label, run.snapshot_path
+    inp = resolve(run.device_file, run.snapshot, reader)
+    if reader is not None and _check(run.device_file, label, inp, reader) != EXIT_OK:
+        run.failed_at = "check"
+        return False
+
     if args.dry_run:
         dry = DryRunIngester(args.dry_run_dir)
         sent = 0
@@ -327,7 +578,7 @@ def _ingest(args: argparse.Namespace) -> int:
             sent += send(dry, s.build(inp), run_id=run_id, device_label=label, snapshot=path)
         if sent:
             log.info("%s: dry run, %d request(s) written to %s", label, sent, args.dry_run_dir)
-        return EXIT_OK
+        return True
 
     assert reader is not None  # --no-check is refused without --dry-run
     client = connect()
@@ -364,11 +615,12 @@ def _ingest(args: argparse.Namespace) -> int:
                     args.verify_timeout,
                     run_id,
                 )
-                return EXIT_FAILED
+                run.failed_at = f"slice {s.name!r}"
+                return False
             log.info("%s: %s: NetBox matches what was sent", label, s.name)
     finally:
         client.close()
-    return EXIT_OK
+    return True
 
 
 if __name__ == "__main__":

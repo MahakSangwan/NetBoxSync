@@ -150,8 +150,8 @@ def _check_device_type(inp: IngestInput, reader: NetBoxReader, report: CheckRepo
     found = netbox_device_types(inp, reader)
     if not found:
         report.errors.append(
-            f"{what} isn't in NetBox (looked up by part number); import it first: "
-            "netboxsync import-types"
+            f"{what} isn't in NetBox (looked up by part number); ingest imports it "
+            "(import-types on its own), but not on a dry run or when the import failed"
         )
     elif len(found) > 1:
         report.errors.append(
