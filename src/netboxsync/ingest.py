@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from netboxsync import addresses, devices, interfaces, macs, vlans
-from netboxsync.config import Creatable, DeviceFile
+from netboxsync.config import DeviceFile
 from netboxsync.inputs import FEXType, IngestInput, InterfaceView
 from netboxsync.netbox import CheckReport, NetBoxReader
 from netboxsync.netbox_write import AddressWriter
@@ -106,9 +106,9 @@ SLICES: list[Slice] = [
     Slice("MAC addresses", macs.build, macs.check, _verify_macs),
     # NetBox only takes a primary MAC already assigned to the interface.
     Slice("primary MACs", macs.build_primary, _checked_with_macs, _verify_primary_macs),
-    # VLANs and switchports (D35) are on hold until the VLAN design is redone:
-    # devices at one site reuse VIDs, and site-assigned VLANs are deprecated
-    # in NetBox 4.6 (VLAN groups instead). See ON_HOLD.
+    Slice("VLANs", vlans.build_vlans, vlans.check_vlans, _verify_vlans),
+    # The VLANs must exist before a switchport refers to them (D22).
+    Slice("switchports", vlans.build_ports, _checked_with_vlans, _verify_ports),
     # Before any address: a VRF that enforces unique space refuses a shared one.
     Slice("VRFs", addresses.build_vrfs, _checked_with_addresses, _verify_vrfs),
     # Never through Diode, which would move the other device's copy (D33).
@@ -121,13 +121,6 @@ SLICES: list[Slice] = [
     ),
     Slice("IP addresses", addresses.build, addresses.check, _verify_addresses),
     Slice("primary IP", addresses.build_primary, _checked_with_addresses, _verify_primary),
-]
-
-#: Built and tested offline but not run (D35, on hold 2026-12-01). They go
-#: back into SLICES after "primary MACs", VLANs first (D22).
-ON_HOLD: list[Slice] = [
-    Slice("VLANs", vlans.build_vlans, vlans.check_vlans, _verify_vlans),
-    Slice("switchports", vlans.build_ports, _checked_with_vlans, _verify_ports),
 ]
 
 
@@ -177,13 +170,11 @@ def resolve(
         records={i.name: i for i in present},
         fexes=tuple(fexes),
     )
-    sites = reader.find(Creatable.SITE, device_file.site)
-    site_vlans = tuple(reader.vlans(sites[0].id)) if len(sites) == 1 else None
     return IngestInput(
         device_file,
         snapshot,
         device_type,
         view,
         shared_addresses=addresses.find_shared(inp, reader),
-        site_vlans=site_vlans,
+        vlans=tuple(reader.vlans(sorted(vlans.device_vlans(inp)))),
     )

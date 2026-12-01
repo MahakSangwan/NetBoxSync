@@ -1,10 +1,11 @@
-"""Slice 5: VLANs at the device's site, and each switchport's mode and VLANs (D35).
+"""Slice 5: global VLANs, and each switchport's mode and VLANs (D35).
 
-VLANs are per site (Mahak): VLAN 10 at a site is one NetBox VLAN, shared by
-every device there, matched by Diode on VID and site (no VLAN group). Only
-missing VLANs are sent, named as the device names them; an existing VLAN is
-never changed, and a device that names it otherwise gets a warning (Mahak).
-IOS's reserved VLANs 1002-1005 are left out.
+A VID is the same VLAN on every device at every site (Mahak), so VLAN 10 is
+one global NetBox VLAN: no site (deprecated for VLANs in NetBox 4.6) and no
+group, matched by Diode on VID alone. Only missing VLANs are sent, named as
+the first device to send them names them; an existing VLAN is never changed,
+and a device that names it otherwise gets one warning line (Mahak: names are
+corrected by hand). IOS's reserved VLANs 1002-1005 are left out.
 
 Switchports: access -> `access` with the access VLAN untagged; a trunk
 allowing every VLAN -> `tagged-all`, otherwise `tagged` with its allowed
@@ -16,7 +17,7 @@ access nor trunk (dynamic, fex-fabric) is left alone.
 """
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -24,7 +25,6 @@ from netboxlabs.diode.sdk.ingester import VLAN, Device, Entity, Interface, Site
 
 from netboxsync import interfaces
 from netboxsync.addresses import poll
-from netboxsync.config import Creatable
 from netboxsync.inputs import IngestInput
 from netboxsync.netbox import CheckReport, NetBoxReader, VLANRecord
 from netboxsync.snapshot import GetterStatus
@@ -55,24 +55,26 @@ def _site(inp: IngestInput) -> Any:
     return Site(name=inp.device_file.site)
 
 
-def _ungrouped(
-    vlans: tuple[VLANRecord, ...] | list[VLANRecord] | None,
-) -> dict[int, list[VLANRecord]]:
+def _global(vlans: Iterable[VLANRecord] | None) -> dict[int, list[VLANRecord]]:
     found: dict[int, list[VLANRecord]] = {}
     for v in vlans or ():
-        if v.group is None:
+        if v.is_global:
             found.setdefault(v.vid, []).append(v)
     return found
+
+
+def _scope(v: VLANRecord) -> str:
+    return f"group {v.group!r}" if v.group is not None else f"site {v.site!r}"
 
 
 # -- VLANs -----------------------------------------------------------------
 
 
 def build_vlans(inp: IngestInput) -> list[Any]:
-    """The device's VLANs the site doesn't have yet; existing ones aren't touched."""
-    have = _ungrouped(inp.site_vlans)
+    """The device's VLANs NetBox doesn't have yet; existing ones aren't touched."""
+    have = _global(inp.vlans)
     return [
-        Entity(vlan=VLAN(vid=vid, name=name, site=_site(inp)))
+        Entity(vlan=VLAN(vid=vid, name=name))
         for vid, name in sorted(device_vlans(inp).items())
         if vid not in have
     ]
@@ -87,34 +89,39 @@ def check_vlans(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> 
         )
         return
     wanted = device_vlans(inp)
-    site = inp.device_file.site
-    ungrouped = _ungrouped(inp.site_vlans)
-    grouped = {v.vid: v for v in inp.site_vlans or () if v.group is not None}
+    glob = _global(inp.vlans)
+    scoped: dict[int, list[VLANRecord]] = {}
+    for v in inp.vlans or ():
+        if not v.is_global:
+            scoped.setdefault(v.vid, []).append(v)
     new, renamed = [], []
     for vid, name in sorted(wanted.items()):
-        found = ungrouped.get(vid, [])
+        found = glob.get(vid, [])
         if len(found) > 1:
-            report.errors.append(f"NetBox has {len(found)} VLANs {vid} at {site} (no group)")
+            report.errors.append(f"NetBox has {len(found)} global VLANs {vid} (D35)")
         elif found:
             if found[0].name != name:
                 renamed.append(f"{vid} {found[0].name!r} (device: {name!r})")
-        elif vid in grouped:
+        elif vid in scoped:
             report.errors.append(
-                f"VLAN {vid} at {site} is only in VLAN group {grouped[vid].group!r}: Diode "
-                "matches site VLANs without a group, so it would create a second one (D35)"
+                f"VLAN {vid} is in NetBox only in "
+                + ", ".join(_scope(v) for v in scoped[vid])
+                + ": Diode would create a global one next to it; delete it, VLANs are "
+                "global (D35)"
             )
         else:
             new.append(vid)
     if new:
-        report.creates.append(f"{len(new)} VLAN(s) at {site}: {_vids(new)}")
+        report.creates.append(f"{len(new)} global VLAN(s): {_vids(new)}")
     if len(wanted) - len(new):
         report.updates.append(
-            f"{len(wanted) - len(new)} VLAN(s) already at {site}, left as they are"
+            f"{len(wanted) - len(new)} VLAN(s) already in NetBox, left as they are"
         )
     if renamed:
         report.warnings.append(
-            f"{len(renamed)} VLAN(s) at {site} have another name in NetBox, which is kept "
-            "(D35): " + ", ".join(renamed[:MAX_LISTED]) + _more(renamed)
+            f"{len(renamed)} VLAN name(s) differ from NetBox's, which are kept (D35): "
+            + ", ".join(renamed[:MAX_LISTED])
+            + _more(renamed)
         )
     check_ports(inp, report)
 
@@ -131,15 +138,11 @@ def verify_vlans(
     wanted = device_vlans(inp)
     if not wanted:
         return []
-    site = inp.device_file.site
 
     def compare() -> list[str]:
-        sites = reader.find(Creatable.SITE, site)
-        if len(sites) != 1:
-            return [f"site {site!r} not found"]
-        have = _ungrouped(reader.vlans(sites[0].id))
+        have = _global(reader.vlans(sorted(wanted)))
         return [
-            f"VLAN {vid} at {site}: {len(have.get(vid, []))} in NetBox, expected 1"
+            f"VLAN {vid}: {len(have.get(vid, []))} global in NetBox, expected 1"
             for vid in sorted(wanted)
             if len(have.get(vid, [])) != 1
         ]
@@ -216,7 +219,7 @@ def build_ports(inp: IngestInput) -> list[Any]:
     device = Device(name=inp.facts.hostname, site=_site(inp))
 
     def vlan(vid: int) -> Any:
-        return VLAN(vid=vid, site=_site(inp))
+        return VLAN(vid=vid)
 
     return [
         Entity(

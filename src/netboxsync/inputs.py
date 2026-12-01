@@ -56,9 +56,9 @@ class IngestInput:
     #: Addresses (host, VRF) NetBox also has on a device this one shares
     #: addresses with (D33): written through the NetBox API, not Diode.
     shared_addresses: frozenset[tuple[str, str | None]] = frozenset()
-    #: The VLANs NetBox has at the device's site; None when NetBox wasn't read
-    #: or the site doesn't exist yet.
-    site_vlans: tuple[VLANRecord, ...] | None = None
+    #: Every VLAN NetBox has with one of the device's VIDs (global or not);
+    #: None when NetBox wasn't read.
+    vlans: tuple[VLANRecord, ...] | None = None
 
     @property
     def driver(self) -> Driver:

@@ -136,6 +136,13 @@ class VLANRecord:
     name: str
     #: VLAN group name, if it's in one.
     group: str | None
+    #: Site name, if it's assigned to one (deprecated in NetBox 4.6).
+    site: str | None = None
+
+    @property
+    def is_global(self) -> bool:
+        """Neither in a group nor at a site: the only VLANs NetBoxSync uses (D35)."""
+        return self.group is None and self.site is None
 
 
 @dataclass(frozen=True)
@@ -205,8 +212,8 @@ class NetBoxReader(Protocol):
         """The MAC addresses on a device's interfaces."""
         ...
 
-    def vlans(self, site_id: int) -> list[VLANRecord]:
-        """The VLANs assigned to a site."""
+    def vlans(self, vids: Sequence[int]) -> list[VLANRecord]:
+        """Every VLAN with any of these VIDs, global or not."""
         ...
 
 
@@ -362,12 +369,23 @@ class PynetboxReader:
             for r in (dict(x) for x in records)
         ]
 
-    def vlans(self, site_id: int) -> list[VLANRecord]:
-        records = self._list("VLANs", partial(self._api.ipam.vlans.filter, site_id=site_id))
-        return [
-            VLANRecord(id=r["id"], vid=r["vid"], name=r["name"], group=_nested(r.get("group")))
-            for r in (dict(x) for x in records)
-        ]
+    def vlans(self, vids: Sequence[int]) -> list[VLANRecord]:
+        vids = sorted(set(vids))
+        found: list[VLANRecord] = []
+        for start in range(0, len(vids), ADDRESS_BATCH):
+            batch = vids[start : start + ADDRESS_BATCH]
+            records = self._list("VLANs", partial(self._api.ipam.vlans.filter, vid=batch))
+            found.extend(
+                VLANRecord(
+                    id=r["id"],
+                    vid=r["vid"],
+                    name=r["name"],
+                    group=_nested(r.get("group")),
+                    site=_nested(r.get("site")),
+                )
+                for r in (dict(x) for x in records)
+            )
+        return found
 
     def mac_addresses(self, device_id: int) -> list[MACAddressRecord]:
         records = self._list(

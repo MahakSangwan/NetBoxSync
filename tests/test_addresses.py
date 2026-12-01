@@ -259,13 +259,13 @@ def test_slices_run_in_order() -> None:
         "interfaces",
         "MAC addresses",
         "primary MACs",
+        "VLANs",
+        "switchports",
         "VRFs",
         "shared IP addresses",
         "IP addresses",
         "primary IP",
     ]
-    # On hold (D35): built and tested, not run.
-    assert [s.name for s in ingest.ON_HOLD] == ["VLANs", "switchports"]
 
 
 def test_reader_looks_addresses_up_in_batches() -> None:

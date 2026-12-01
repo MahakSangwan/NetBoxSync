@@ -6,9 +6,8 @@ from netsdk.cisco.ios import IOSVLAN
 from netsdk.cisco.nxos import NXOSVLAN, NXOSInterface, NXOSSwitchport
 
 from netboxsync import vlans
-from netboxsync.config import Creatable
 from netboxsync.inputs import IngestInput, InterfaceView
-from netboxsync.netbox import CheckReport, InterfaceRecord, Ref, VLANRecord
+from netboxsync.netbox import CheckReport, InterfaceRecord, VLANRecord
 from netboxsync.snapshot import GetterResult, GetterStatus, Snapshot, dump_result
 from tests.conftest import device_file
 from tests.test_devices import record
@@ -52,7 +51,7 @@ def snapshot(**getters: GetterResult) -> Snapshot:
 
 def make_input(
     snap: Snapshot | None = None,
-    site_vlans: list[VLANRecord] | None = None,
+    known: list[VLANRecord] | None = None,
     records: list[InterfaceRecord] | None = None,
 ) -> IngestInput:
     view = InterfaceView(
@@ -63,7 +62,7 @@ def make_input(
         device_file(),
         snap or snapshot(),
         interface_view=view,
-        site_vlans=tuple(site_vlans or []),
+        vlans=tuple(known or []),
     )
 
 
@@ -96,13 +95,18 @@ def test_ios_reserved_vlans_are_left_out() -> None:
 
 
 def test_only_missing_vlans_are_sent() -> None:
-    inp = make_input(site_vlans=[VLANRecord(5, 10, "Users", None), VLANRecord(6, 1, "x", None)])
+    inp = make_input(known=[VLANRecord(5, 10, "Users", None), VLANRecord(6, 1, "x", None)])
     sent = [e.vlan for e in vlans.build_vlans(inp)]
-    assert [(v.vid, v.name, v.site.name) for v in sent] == [
-        (20, "VOICE", "NYC-DC01"),
-        (30, "VLAN0030", "NYC-DC01"),
-    ]
-    assert not sent[0].tags  # shared by the site, not ours
+    assert [(v.vid, v.name) for v in sent] == [(20, "VOICE"), (30, "VLAN0030")]
+    assert not sent[0].HasField("site")  # global (D35)
+    assert not sent[0].tags  # shared by every device, not ours
+
+
+def test_a_vlan_at_a_site_or_in_a_group_is_not_the_global_one() -> None:
+    inp = make_input(
+        known=[VLANRecord(5, 10, "USERS", None, site="NYC-DC01"), VLANRecord(6, 20, "V", "g")]
+    )
+    assert [e.vlan.vid for e in vlans.build_vlans(inp)] == [1, 10, 20, 30]
 
 
 def check(inp: IngestInput) -> CheckReport:
@@ -112,26 +116,35 @@ def check(inp: IngestInput) -> CheckReport:
 
 
 def test_check_keeps_netbox_names_with_a_warning() -> None:
-    report = check(make_input(site_vlans=[VLANRecord(5, 10, "Users", None)]))
+    report = check(make_input(known=[VLANRecord(5, 10, "Users", None)]))
     assert report.ok
-    assert "3 VLAN(s) at NYC-DC01: 1,20,30" in report.creates
-    assert "1 VLAN(s) already at NYC-DC01, left as they are" in report.updates
+    assert "3 global VLAN(s): 1,20,30" in report.creates
+    assert "1 VLAN(s) already in NetBox, left as they are" in report.updates
     assert (
-        "1 VLAN(s) at NYC-DC01 have another name in NetBox, which is kept (D35): "
-        "10 'Users' (device: 'USERS')"
+        "1 VLAN name(s) differ from NetBox's, which are kept (D35): 10 'Users' (device: 'USERS')"
     ) in report.warnings
 
 
-def test_check_refuses_a_vlan_only_in_a_group() -> None:
-    report = check(make_input(site_vlans=[VLANRecord(5, 10, "USERS", "campus")]))
-    assert any("VLAN 10 at NYC-DC01 is only in VLAN group 'campus'" in e for e in report.errors)
+def test_check_refuses_a_vlan_only_in_a_group_or_at_a_site() -> None:
+    report = check(
+        make_input(
+            known=[
+                VLANRecord(5, 10, "USERS", "campus"),
+                VLANRecord(6, 10, "USERS", None, site="NYC-DC01"),
+                VLANRecord(7, 20, "VOICE", None),
+                VLANRecord(8, 20, "VOICE", None, site="NYC-DC01"),
+            ]
+        )
+    )
+    assert report.errors == [
+        "VLAN 10 is in NetBox only in group 'campus', site 'NYC-DC01': Diode would create a "
+        "global one next to it; delete it, VLANs are global (D35)"
+    ]  # 20 has a global one too, which is used
 
 
 def test_check_refuses_two_vlans_with_one_vid() -> None:
     two = [VLANRecord(5, 10, "USERS", None), VLANRecord(6, 10, "USERS", None)]
-    assert (
-        "NetBox has 2 VLANs 10 at NYC-DC01 (no group)" in check(make_input(site_vlans=two)).errors
-    )
+    assert "NetBox has 2 global VLANs 10 (D35)" in check(make_input(known=two)).errors
 
 
 def test_no_vlans_skips_both_slices() -> None:
@@ -145,11 +158,11 @@ def test_no_vlans_skips_both_slices() -> None:
 
 
 def test_verify_vlans() -> None:
-    site = Ref(1, "NYC-DC01")
-    reader = FakeNetBox({**NETBOX.objects, Creatable.SITE: [site]})
-    reader.vlan_list = {1: [VLANRecord(n, vid, "", None) for n, vid in enumerate((1, 10, 20))]}
+    reader = FakeNetBox(NETBOX.objects)
+    reader.vlan_list = [VLANRecord(n, vid, "", None) for n, vid in enumerate((1, 10, 20))]
+    reader.vlan_list.append(VLANRecord(9, 30, "", None, site="NYC-DC01"))
     assert vlans.verify_vlans(make_input(), reader, timeout=0) == [
-        "VLAN 30 at NYC-DC01: 0 in NetBox, expected 1"
+        "VLAN 30: 0 global in NetBox, expected 1"
     ]
 
 
@@ -184,7 +197,8 @@ def test_port_entities() -> None:
     entities = {e.interface.name: e.interface for e in vlans.build_ports(make_input())}
     trunk = entities["Ethernet1/2"]
     assert trunk.mode == "tagged"
-    assert (trunk.untagged_vlan.vid, trunk.untagged_vlan.site.name) == (1, "NYC-DC01")
+    assert trunk.untagged_vlan.vid == 1
+    assert not trunk.untagged_vlan.HasField("site")
     assert [v.vid for v in trunk.tagged_vlans] == [10, 20]
     assert not trunk.tags
     assert not entities["Ethernet1/3"].tagged_vlans
@@ -193,7 +207,7 @@ def test_port_entities() -> None:
 
 def test_check_ports() -> None:
     report = check(
-        make_input(site_vlans=[VLANRecord(n, v, "", None) for n, v in enumerate((1, 10, 20, 30))])
+        make_input(known=[VLANRecord(n, v, "", None) for n, v in enumerate((1, 10, 20, 30))])
     )
     assert "switchports: 2 access, 1 tagged, 1 tagged-all" in report.updates
     assert (

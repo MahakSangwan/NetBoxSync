@@ -36,7 +36,7 @@ class FakeNetBox:
         ip_addresses: list[IPAddressRecord] | None = None,
         vrfs: list[VRFRecord] | None = None,
         macs: dict[int, list[MACAddressRecord]] | None = None,
-        vlans: dict[int, list[VLANRecord]] | None = None,
+        vlans: list[VLANRecord] | None = None,
     ) -> None:
         self.objects = objects
         self.device_list = devices or []
@@ -51,7 +51,7 @@ class FakeNetBox:
         #: device id -> MAC addresses
         self.mac_list = macs or {}
         #: site id -> VLANs
-        self.vlan_list = vlans or {}
+        self.vlan_list = vlans or []
 
     def find(
         self, kind: Creatable, name: str, *, site_id: int | None = None, ignore_case: bool = False
@@ -120,8 +120,8 @@ class FakeNetBox:
     def mac_addresses(self, device_id: int) -> list[MACAddressRecord]:
         return list(self.mac_list.get(device_id, []))
 
-    def vlans(self, site_id: int) -> list[VLANRecord]:
-        return list(self.vlan_list.get(site_id, []))
+    def vlans(self, vids: Sequence[int]) -> list[VLANRecord]:
+        return [v for v in self.vlan_list if v.vid in vids]
 
 
 #: The type of the conftest device, as import-types leaves it in NetBox.
