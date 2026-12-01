@@ -9,11 +9,10 @@ addresses get role `secondary`. IPv6 link-local addresses are left out: they
 aren't routable, and a hand-set fe80::1 repeats on every interface.
 
 Diode identifies an address by host address and VRF alone, so an address
-another device already has would be moved off it: `check` makes that an
-error. Devices listed under each other's `shares_addresses_with` (a
-replacement and the device it replaces) may have the same address: those
-addresses go through the NetBox API with the write token, on both devices,
-never through Diode (D33). No prefixes: those come from BlueCat later.
+another device already has would be moved off it. Such an address is shared
+instead (D37): it goes through the NetBox API with the write token, one copy
+per device, never through Diode (D33), and `check` warns, naming the other
+device, so a duplicate that is a mistake stays visible. No prefixes: those come from BlueCat later.
 
 The primary IP is its own slice, sent after the addresses have been read
 back: NetBox only takes a primary IP that's already on one of the device's
@@ -191,20 +190,14 @@ def _host(r: IPAddressRecord) -> str:
     return str(ipaddress.ip_interface(r.address).ip)
 
 
-def _paired(inp: IngestInput, r: IPAddressRecord) -> bool:
-    """Whether `r` is on a device this one may share addresses with."""
-    listed = {n.lower() for n in inp.device_file.shares_addresses_with}
-    return r.device is not None and r.device.lower() in listed
-
-
 def _device_id(inp: IngestInput, reader: NetBoxReader) -> int | None:
     found = reader.devices(chassis_serial=inp.facts.serial_number)
     return found[0].id if len(found) == 1 else None
 
 
 def find_shared(inp: IngestInput, reader: NetBoxReader) -> frozenset[tuple[str, str | None]]:
-    """The addresses NetBox also has, in the same VRF, on a listed device."""
-    if not inp.device_file.shares_addresses_with or not collected(inp):
+    """The addresses NetBox also has, in the same VRF, on another device (D37)."""
+    if not collected(inp):
         return frozenset()
     planned = {(a.host, a.vrf) for a in plan(inp)}
     if not planned:
@@ -213,7 +206,7 @@ def find_shared(inp: IngestInput, reader: NetBoxReader) -> frozenset[tuple[str, 
     return frozenset(
         key
         for r in reader.ip_addresses(addresses=sorted({host for host, _ in planned}))
-        if (key := (_host(r), r.vrf)) in planned and r.device_id != own and _paired(inp, r)
+        if (key := (_host(r), r.vrf)) in planned and r.device_id is not None and r.device_id != own
     )
 
 
@@ -291,12 +284,6 @@ def _create(client: AddressWriter, fields: dict[str, Any]) -> int:
 # -- checking --------------------------------------------------------------
 
 
-def _where(r: IPAddressRecord) -> str:
-    if r.device is None:
-        return f"#{r.id} (not on a device interface)"
-    return f"#{r.id} on {r.device} {r.interface}"
-
-
 def check(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
     status = inp.snapshot.status("ip_addresses")
     if status is not GetterStatus.OK:
@@ -323,21 +310,13 @@ def check(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
         known.setdefault(_host(r), []).append(r)
     creates = updates = 0
     shared: dict[tuple[str, str | None], PlannedAddress] = {}
+    also: dict[tuple[str, str | None], list[IPAddressRecord]] = {}
     for a in planned:
         same = [r for r in known.get(a.host, []) if r.vrf == a.vrf]
         others = [r for r in same if r.device_id is not None and r.device_id != device_id]
-        foreign = [r for r in others if not _paired(inp, r)]
-        if foreign:
-            report.errors.append(
-                f"address {a.address} ({a.vrf or 'global'}) on {a.interface} is already "
-                + ", ".join(_where(r) for r in foreign)
-                + ": Diode would move it to this device. If the two devices really both have "
-                "it (e.g. one replaces the other), list each under the other's "
-                "shares_addresses_with (D33); a reused name for a site-local VRF needs that "
-                "VRF listed as site-local (D32)"
-            )
-        elif others:
+        if others:
             shared[(a.host, a.vrf)] = a
+            also[(a.host, a.vrf)] = others
         elif same:
             updates += 1
         else:
@@ -347,18 +326,16 @@ def check(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
     if updates:
         report.updates.append(f"{updates} IP address(es) already in NetBox")
     if shared:
-        peers = sorted(
-            {
-                r.device
-                for key in shared
-                for r in known.get(key[0], [])
-                if r.vrf == key[1] and r.device and _paired(inp, r)
-            }
-        )
-        report.updates.append(
-            f"{len(shared)} address(es) shared with {', '.join(peers)}, written through the "
-            "NetBox API with the write token, not Diode (D33): "
-            + ", ".join(f"{a.address} {a.interface}" for a in list(shared.values())[:10])
+        listed = [
+            f"{a.address} ({a.vrf or 'global'}) {a.interface}, also "
+            + ", ".join(f"{r.device} {r.interface}" for r in also[key])
+            for key, a in shared.items()
+        ]
+        report.warnings.append(
+            f"{len(shared)} address(es) are on other devices too, and are written through "
+            "the NetBox API with the write token, not Diode (D37): "
+            + "; ".join(listed[:10])
+            + (f" ... and {len(listed) - 10} more" if len(listed) > 10 else "")
         )
         if not os.environ.get(NETBOX_WRITE_TOKEN_ENV):
             report.errors.append(

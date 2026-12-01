@@ -75,9 +75,6 @@ class DeviceFile(_Strict):
     status: DeviceStatus = DeviceStatus.ACTIVE
     #: Interface holding the management (primary) IP, when it isn't mgmt0 (D6).
     management_interface: Name | None = None
-    #: Devices (NetBox names) allowed to have the same addresses as this one,
-    #: e.g. a replacement and the device it replaces (D33). Listed on both.
-    shares_addresses_with: frozenset[Name] = frozenset()
 
     #: Reference objects this run may create when NetBox doesn't have them.
     create: frozenset[Creatable] = frozenset()

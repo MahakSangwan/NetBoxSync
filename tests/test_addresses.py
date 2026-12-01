@@ -5,6 +5,7 @@ from typing import Any
 
 import pytest
 from netsdk.core import IPAddress
+from pydantic import ValidationError
 
 from netboxsync import addresses, ingest
 from netboxsync.inputs import IngestInput
@@ -116,15 +117,6 @@ def test_new_and_known_addresses() -> None:
         "VRFs (shared by name): management",
         "primary IP: 10.0.0.5/24, 2001:db8::5/64 on mgmt0",
     ]
-
-
-def test_address_on_another_device_is_an_error() -> None:
-    report = run_check(make_input(), [on("10.1.0.1/24", device_id=7)])
-    assert not report.ok
-    assert report.errors[0].startswith(
-        "address 10.1.0.1/24 (global) on Vlan10 is already #900 on sw9 Vlan10: Diode would "
-        "move it to this device"
-    )
 
 
 def test_same_address_in_another_vrf_is_not_a_conflict() -> None:
@@ -287,52 +279,43 @@ def test_reader_looks_addresses_up_in_batches() -> None:
 
 # -- shared addresses (D33) --------------------------------------------------
 
-PAIRED: dict[str, Any] = {"shares_addresses_with": ["OOB-CORE"]}
-
 
 def on_oob(address: str, **kw: Any) -> IPAddressRecord:
     return on(address, device_id=7, device="OOB-CORE", id=500, **kw)
 
 
-def test_device_file_lists_the_other_device() -> None:
-    assert device_file(**PAIRED).shares_addresses_with == frozenset({"OOB-CORE"})
+def test_the_old_device_file_key_is_gone() -> None:
+    with pytest.raises(ValidationError, match="shares_addresses_with"):
+        device_file(shares_addresses_with=["OOB-CORE"])
 
 
-def test_address_on_a_listed_device_is_shared(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_an_address_on_another_device_is_shared_with_a_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv(NETBOX_WRITE_TOKEN_ENV, "x")
-    report = run_check(make_input(**PAIRED), [on_oob("10.1.0.1/24")])
+    report = run_check(
+        make_input(),
+        [on_oob("10.1.0.1/24"), on("10.1.0.1/24", device_id=8, device="OTHER", id=501)],
+    )
     assert report.ok, report.errors
     assert (
-        "1 address(es) shared with OOB-CORE, written through the NetBox API with the write "
-        "token, not Diode (D33): 10.1.0.1/24 Vlan10"
-    ) in report.updates
-
-
-def test_listed_devices_match_ignoring_case(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv(NETBOX_WRITE_TOKEN_ENV, "x")
-    inp = make_input(shares_addresses_with=["oob-core"])
-    assert run_check(inp, [on_oob("10.1.0.1/24")]).ok
+        "1 address(es) are on other devices too, and are written through the NetBox API with "
+        "the write token, not Diode (D37): 10.1.0.1/24 (global) Vlan10, also OOB-CORE Vlan10, "
+        "OTHER Vlan10"
+    ) in report.warnings
 
 
 def test_shared_addresses_need_the_write_token(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(NETBOX_WRITE_TOKEN_ENV, raising=False)
-    report = run_check(make_input(**PAIRED), [on_oob("10.1.0.1/24")])
+    report = run_check(make_input(), [on_oob("10.1.0.1/24")])
     assert report.errors == [
         f"shared addresses are written with {NETBOX_WRITE_TOKEN_ENV}, which isn't set"
     ]
 
 
-def test_a_device_not_listed_is_still_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv(NETBOX_WRITE_TOKEN_ENV, "x")
-    report = run_check(make_input(**PAIRED), [on("10.1.0.1/24", device_id=8, device="OTHER")])
-    assert not report.ok
-    assert "already #900 on OTHER Vlan10" in report.errors[0]
-    assert "shares_addresses_with (D33)" in report.errors[0]
-
-
 def test_a_shared_primary_ip_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(NETBOX_WRITE_TOKEN_ENV, "x")
-    report = run_check(make_input(**PAIRED), [on_oob("10.0.0.5/24", vrf="management")])
+    report = run_check(make_input(), [on_oob("10.0.0.5/24", vrf="management")])
     assert report.errors == [
         "primary IP 10.0.0.5/24 is shared with another device: Diode would set the other "
         "device's copy (D33). Use a management address of its own"
@@ -349,13 +332,12 @@ def test_find_shared() -> None:
             on("10.0.0.5/24", vrf="management"),  # this device's own copy
         ],
     )
-    assert addresses.find_shared(make_input(**PAIRED), reader) == {("10.1.0.1", None)}
-    assert addresses.find_shared(make_input(), reader) == frozenset()  # nothing listed
+    assert addresses.find_shared(make_input(), reader) == {("10.1.0.1", None)}
 
 
 def shared_input(**df: Any) -> IngestInput:
     return IngestInput(
-        device_file(**PAIRED, **df),
+        device_file(**df),
         snapshot(),
         shared_addresses=frozenset({("10.1.0.1", None), ("10.1.1.1", None)}),
     )

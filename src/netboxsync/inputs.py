@@ -53,8 +53,8 @@ class IngestInput:
     device_type: DeviceTypeRecord | None = None
     #: None when NetBox wasn't read (a dry run with --no-check).
     interface_view: InterfaceView | None = None
-    #: Addresses (host, VRF) NetBox also has on a device this one shares
-    #: addresses with (D33): written through the NetBox API, not Diode.
+    #: Addresses (host, VRF) NetBox also has on another device (D33, D37):
+    #: written through the NetBox API, not Diode.
     shared_addresses: frozenset[tuple[str, str | None]] = frozenset()
     #: Every VLAN NetBox has with one of the device's VIDs (global or not);
     #: None when NetBox wasn't read.
