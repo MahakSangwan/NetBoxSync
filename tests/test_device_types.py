@@ -326,3 +326,28 @@ def test_a_file_found_by_name_is_imported_with_the_reported_part_number() -> Non
         "Cisco N2K-C2348TQ-10GE: found by file name: ... has part_number 'N2K-C2348TQ' "
         "(used by sw1 FEX 105)"
     )
+
+
+def test_import_types_for_given_devices_only(
+    cli_env: tuple[Path, FakeNetBox, FakeWriter], caplog: pytest.LogCaptureFixture
+) -> None:
+    workdir, _, writer = cli_env
+    write_snapshot(make_snapshot(), workdir / "snapshots")  # sw1
+    other = make_snapshot().model_copy(update={"device_label": "sw2"})
+    write_snapshot(other, workdir / "snapshots")
+    for name in ("sw1", "ghost"):
+        (workdir / f"{name}.yaml").write_text("not read\n")
+    # sw2 has a snapshot but isn't asked for; ghost is asked for but has none.
+    assert cli.main(["import-types", "sw1.yaml", "ghost.yaml"]) == cli.EXIT_FAILED
+    assert len(writer.types) == 1
+    assert "ghost: " in caplog.text
+    assert "collect it first" in caplog.text
+    assert "sw2" not in caplog.text
+
+
+def test_import_types_devices_or_part_numbers(
+    cli_env: tuple[Path, FakeNetBox, FakeWriter],
+) -> None:
+    workdir, _, _ = cli_env
+    (workdir / "sw1.yaml").write_text("not read\n")
+    assert cli.main(["import-types", "sw1.yaml", "--part-number", "X"]) == cli.EXIT_INPUT

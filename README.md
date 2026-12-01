@@ -78,16 +78,18 @@ how far it got, and its error and warning counts; the exit status is non-zero
 if any device failed. Warnings are yellow and errors red on a terminal (not
 with `NO_COLOR` set). The device listed first names new VLANs (D35).
 
-The steps also run on their own, one device or one snapshot directory at a time:
+The steps also run on their own, and take device files and directories the
+same way (a failing device is skipped, and a summary closes the run):
 
 ```
-uv run netboxsync collect devices/sw1.yaml      # -> snapshots/sw1/<timestamp>.json
+uv run netboxsync collect devices/ --workers 4  # -> snapshots/<device>/<timestamp>.json
 uv run netboxsync import-types --dry-run        # device types the snapshots need
-uv run netboxsync import-types                  # import them (write token)
-uv run netboxsync check   devices/sw1.yaml      # references, device identity, rack space
+uv run netboxsync import-types devices/sw1.yaml # just this device's types (write token)
+uv run netboxsync check   devices/              # references, device identity, rack space
 ```
 
-`import-types` imports the model of every device's newest snapshot, or the
+`import-types` imports the models (and FEX models) in the newest snapshots of
+the given devices, of every device with a snapshot when none is given, or the
 given `--part-number`s (with `--manufacturer`, default Cisco). It downloads the
 library at `--library-ref` (a commit; default the latest on master), caches it
 under `~/.cache/netboxsync`, and leaves types NetBox already has alone.

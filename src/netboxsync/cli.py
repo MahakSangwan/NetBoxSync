@@ -11,7 +11,7 @@ import argparse
 import logging
 import os
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -87,19 +87,33 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("ping", help="check NetBox and Diode are reachable and the credentials work")
 
     p = sub.add_parser(
-        "check", help="check a device file (and its latest snapshot, if any) against NetBox"
+        "check", help="check devices (and their latest snapshots, if any) against NetBox"
     )
-    p.add_argument("device_file", type=Path)
-    _snapshot_args(p)
+    _devices_arg(p)
+    p.add_argument(
+        "--snapshot",
+        default="latest",
+        help="with one device: snapshot file, or 'latest' (default) for the newest",
+    )
+    p.add_argument("--snapshot-dir", type=Path, default=Path("snapshots"))
 
-    p = sub.add_parser("collect", help="run every getter on a device and save a snapshot")
-    p.add_argument("device_file", type=Path)
+    p = sub.add_parser("collect", help="run every getter on devices and save their snapshots")
+    _devices_arg(p)
     p.add_argument("--snapshot-dir", type=Path, default=Path("snapshots"))
     p.add_argument("--session-log-dir", type=Path, default=Path("session_logs"))
+    _workers_arg(p)
 
     p = sub.add_parser(
         "import-types",
         help="import device types from the community library into NetBox (write token)",
+    )
+    p.add_argument(
+        "device_files",
+        type=Path,
+        nargs="*",
+        metavar="DEVICE_FILE_OR_DIR",
+        help="import these devices' models (from their latest snapshots); default: every "
+        "device with a snapshot",
     )
     p.add_argument(
         "--snapshot-dir",
@@ -129,13 +143,7 @@ def _parser() -> argparse.ArgumentParser:
         "ingest",
         help="onboard devices: collect, import device types, check, and send to NetBox (D36)",
     )
-    p.add_argument(
-        "device_files",
-        type=Path,
-        nargs="+",
-        metavar="DEVICE_FILE_OR_DIR",
-        help="device files, run in the order given, or directories of them (alphabetical)",
-    )
+    _devices_arg(p)
     p.add_argument(
         "--snapshot",
         default="latest",
@@ -170,6 +178,20 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _devices_arg(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "device_files",
+        type=Path,
+        nargs="+",
+        metavar="DEVICE_FILE_OR_DIR",
+        help="device files, run in the order given, or directories of them (alphabetical)",
+    )
+
+
+def _workers_arg(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--workers", type=int, default=1, help="devices collected at once (default 1)")
+
+
 def _type_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--local-types",
@@ -201,7 +223,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "ingest" and args.no_check and not args.dry_run:
         log.error("--no-check is only allowed with --dry-run: nothing is sent unchecked")
         return EXIT_INPUT
-    if args.command == "ingest" and args.workers < 1:
+    if args.command in ("ingest", "collect") and args.workers < 1:
         log.error("--workers must be at least 1")
         return EXIT_INPUT
     try:
@@ -271,17 +293,32 @@ def _check(
 
 
 def _check_command(args: argparse.Namespace) -> int:
-    device_file = load_device_file(args.device_file)
-    label = device_label(args.device_file)
+    paths = device_paths(args.device_files)
+    if args.snapshot != "latest" and len(paths) != 1:
+        raise ConfigError("--snapshot FILE needs exactly one device file")
+    return _over_devices(paths, "checked", lambda runs: _check_runs(args, runs))
+
+
+def _check_runs(args: argparse.Namespace, runs: list[DeviceRun]) -> None:
     reader = PynetboxReader.from_env()
-    try:
-        _, snapshot = _snapshot(args, device_file, label)
-    except SnapshotError as exc:
-        if args.snapshot != "latest":
-            raise
-        log.warning("%s: %s; checking the device file only", label, exc)
-        return _check(device_file, label, None, reader)
-    return _check(device_file, label, resolve(device_file, snapshot, reader), reader)
+    for run in runs:
+        assert run.device_file is not None
+        try:
+            _, snapshot = _snapshot(args, run.device_file, run.label)
+            inp: IngestInput | None = resolve(run.device_file, snapshot, reader)
+        except SnapshotError as exc:
+            if args.snapshot != "latest":
+                log.error("%s: %s", run.label, exc)
+                run.fail("snapshot")
+                continue
+            log.warning("%s: %s; checking the device file only", run.label, exc)
+            inp = None
+        try:
+            if _check(run.device_file, run.label, inp, reader) != EXIT_OK:
+                run.fail("check")
+        except NetBoxError as exc:
+            log.error("%s: %s", run.label, exc)
+            run.fail("check")
 
 
 def _snapshot(
@@ -303,17 +340,15 @@ def _snapshot(
 
 
 def _collect(args: argparse.Namespace) -> int:
-    device_file = load_device_file(args.device_file)
-    label = device_label(args.device_file)
-    driver = DRIVERS[device_file.driver]
-    device = open_device(device_file, args.session_log_dir)
-    snapshot = collect(device, driver, label)
-    path = write_snapshot(snapshot, args.snapshot_dir)
-    failed = [n for n, r in snapshot.getters.items() if r.status is GetterStatus.ERROR]
-    log.info("%s: snapshot written to %s", label, path)
-    if failed:
-        log.warning("%s: getters that failed: %s", label, ", ".join(failed))
-    return EXIT_OK
+    return _over_devices(
+        device_paths(args.device_files), "collected", lambda runs: _collect_runs(args, runs)
+    )
+
+
+def _collect_runs(args: argparse.Namespace, runs: list[DeviceRun]) -> None:
+    log.info("collecting %d device(s), %d at a time", len(runs), args.workers)
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        list(pool.map(lambda r: _collect_one(r, args), runs))
 
 
 def wanted_types(snapshots: Mapping[str, Snapshot]) -> dict[tuple[str, str], list[str]]:
@@ -377,10 +412,23 @@ def _run_import(
 
 
 def _import_types(args: argparse.Namespace) -> int:
+    if args.part_number and args.device_files:
+        raise ConfigError("give device files or --part-number, not both")
+    missing = False
     if args.part_number:
         wanted: dict[tuple[str, str], list[str]] = {
             (args.manufacturer, pn): [] for pn in args.part_number
         }
+    elif args.device_files:
+        snapshots = {}
+        for path in device_paths(args.device_files):
+            label = device_label(path)
+            try:
+                snapshots[label] = read_snapshot(latest_snapshot_path(args.snapshot_dir, label))
+            except SnapshotError as exc:
+                log.error("%s: %s; collect it first", label, exc)
+                missing = True
+        wanted = wanted_types(snapshots)
     else:
         if not args.snapshot_dir.is_dir():
             raise ConfigError(
@@ -391,7 +439,8 @@ def _import_types(args: argparse.Namespace) -> int:
             raise ConfigError(
                 f"{args.snapshot_dir}: no snapshots; collect first, or use --part-number"
             )
-    return EXIT_OK if _run_import(args, wanted, PynetboxReader.from_env()) else EXIT_FAILED
+    ok = _run_import(args, wanted, PynetboxReader.from_env()) if wanted else True
+    return EXIT_OK if ok and not missing else EXIT_FAILED
 
 
 # -- ingest (D36) ------------------------------------------------------------
@@ -481,28 +530,37 @@ def _collect_one(run: DeviceRun, args: argparse.Namespace) -> None:
         log.warning("%s: getters that failed: %s", run.label, ", ".join(failed))
 
 
-def _ingest(args: argparse.Namespace) -> int:
-    paths = device_paths(args.device_files)
-    if args.snapshot != "latest" and (len(paths) != 1 or not args.no_collect):
-        raise ConfigError("--snapshot FILE needs --no-collect and exactly one device file")
+def _over_devices(paths: list[Path], done: str, body: Callable[[list[DeviceRun]], None]) -> int:
+    """Load each device file, run `body` on those that loaded, and sum up (D36).
+
+    A device that fails is skipped by the steps after; the others carry on.
+    """
     runs = {device_label(p): DeviceRun(device_label(p), p) for p in paths}
     tally = _Tally(runs)
     logging.getLogger().addHandler(tally)
     try:
-        _run_ingest(args, list(runs.values()))
+        for run in runs.values():
+            try:
+                run.device_file = load_device_file(run.path)
+            except ConfigError as exc:
+                log.error("%s: %s", run.label, exc)
+                run.fail("device file", EXIT_INPUT)
+        loaded = [r for r in runs.values() if r.ok]
+        if loaded:
+            body(loaded)
     finally:
         logging.getLogger().removeHandler(tally)
-    return _summary(list(runs.values()))
+    return _summary(list(runs.values()), done)
+
+
+def _ingest(args: argparse.Namespace) -> int:
+    paths = device_paths(args.device_files)
+    if args.snapshot != "latest" and (len(paths) != 1 or not args.no_collect):
+        raise ConfigError("--snapshot FILE needs --no-collect and exactly one device file")
+    return _over_devices(paths, "ingested", lambda runs: _run_ingest(args, runs))
 
 
 def _run_ingest(args: argparse.Namespace, runs: list[DeviceRun]) -> None:
-    for run in runs:
-        try:
-            run.device_file = load_device_file(run.path)
-        except ConfigError as exc:
-            log.error("%s: %s", run.label, exc)
-            run.fail("device file", EXIT_INPUT)
-
     if args.no_collect:
         for run in (r for r in runs if r.ok):
             assert run.device_file is not None
@@ -512,14 +570,13 @@ def _run_ingest(args: argparse.Namespace, runs: list[DeviceRun]) -> None:
                 log.error("%s: %s", run.label, exc)
                 run.fail("snapshot")
     else:
-        todo = [r for r in runs if r.ok]
-        log.info("collecting %d device(s), %d at a time", len(todo), args.workers)
-        with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            list(pool.map(lambda r: _collect_one(r, args), todo))
+        _collect_runs(args, runs)
 
-    reader = None if args.no_check else PynetboxReader.from_env()
     ready = [r for r in runs if r.ok]
-    if reader is not None and ready:
+    if not ready:
+        return
+    reader = None if args.no_check else PynetboxReader.from_env()
+    if reader is not None:
         snapshots = {r.label: r.snapshot for r in ready if r.snapshot is not None}
         try:
             _run_import(args, wanted_types(snapshots), reader)
@@ -539,12 +596,12 @@ def _run_ingest(args: argparse.Namespace, runs: list[DeviceRun]) -> None:
             run.fail(run.failed_at or "ingest")
 
 
-def _summary(runs: list[DeviceRun]) -> int:
+def _summary(runs: list[DeviceRun], done: str) -> int:
     log.info("summary: %d device(s)", len(runs))
     for run in runs:
         counts = f"{run.errors} error(s), {run.warnings} warning(s)"
         if run.ok:
-            log.info("  %-24s ingested (%s)", run.label, counts)
+            log.info("  %-24s %s (%s)", run.label, done, counts)
         else:
             log.error("  %-24s failed at %s (%s)", run.label, run.failed_at, counts)
     failed = [r for r in runs if not r.ok]

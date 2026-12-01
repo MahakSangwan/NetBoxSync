@@ -213,3 +213,45 @@ def test_colour_only_on_a_terminal_without_no_color(monkeypatch: pytest.MonkeyPa
     assert not cli.use_colour(io.StringIO())
     monkeypatch.setenv("NO_COLOR", "1")
     assert not cli.use_colour(Terminal())
+
+
+# -- collect and check over many devices ----------------------------------------
+
+
+def test_collect_takes_a_directory(
+    devices: Path, collected: list[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    assert cli.main(["collect", str(devices), "--workers", "2"]) == cli.EXIT_FAILED
+    assert sorted(collected) == ["sw1", "sw2", "sw3"]
+    assert (devices.parent / "snapshots" / "sw2").is_dir()
+    summary = caplog.text[caplog.text.index("summary: 3 device(s)") :]
+    assert "sw1                      collected" in summary
+    assert "sw3                      failed at collect" in summary
+
+
+def test_collect_workers_must_be_positive(devices: Path) -> None:
+    assert cli.main(["collect", str(devices), "--workers", "0"]) == cli.EXIT_INPUT
+
+
+def test_check_carries_on_past_a_failing_device(
+    workdir: Path, fake_netbox: FakeNetBox, caplog: pytest.LogCaptureFixture
+) -> None:
+    from netboxsync.snapshot import write_snapshot
+
+    write_snapshot(
+        make_snapshot().model_copy(update={"device_label": "sw2"}), workdir / "snapshots"
+    )
+    (workdir / "sw2.yaml").write_text(DEVICE_YAML.replace("NYC-DC01", "NOWHERE"))
+    (workdir / "sw3.yaml").write_text(DEVICE_YAML)  # no snapshot: the file only
+    assert cli.main(["check", "sw2.yaml", "sw1.yaml", "sw3.yaml"]) == cli.EXIT_FAILED
+    summary = caplog.text[caplog.text.index("summary: 3 device(s)") :]
+    lines = [line for line in summary.splitlines() if "  sw" in line]
+    assert "sw2" in lines[0]
+    assert "failed at check" in lines[0]
+    assert "sw1                      checked" in lines[1]
+    assert "sw3                      checked" in lines[2]
+    assert "checking the device file only" in caplog.text
+
+
+def test_check_snapshot_file_needs_one_device(devices: Path) -> None:
+    assert cli.main(["check", str(devices), "--snapshot", "x.json"]) == cli.EXIT_INPUT
