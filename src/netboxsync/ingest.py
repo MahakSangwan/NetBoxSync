@@ -106,9 +106,9 @@ SLICES: list[Slice] = [
     Slice("MAC addresses", macs.build, macs.check, _verify_macs),
     # NetBox only takes a primary MAC already assigned to the interface.
     Slice("primary MACs", macs.build_primary, _checked_with_macs, _verify_primary_macs),
-    Slice("VLANs", vlans.build_vlans, vlans.check_vlans, _verify_vlans),
-    # The VLANs must exist before a switchport refers to them (D22).
-    Slice("switchports", vlans.build_ports, _checked_with_vlans, _verify_ports),
+    # VLANs and switchports (D35) are on hold until the VLAN design is redone:
+    # devices at one site reuse VIDs, and site-assigned VLANs are deprecated
+    # in NetBox 4.6 (VLAN groups instead). See ON_HOLD.
     # Before any address: a VRF that enforces unique space refuses a shared one.
     Slice("VRFs", addresses.build_vrfs, _checked_with_addresses, _verify_vrfs),
     # Never through Diode, which would move the other device's copy (D33).
@@ -121,6 +121,13 @@ SLICES: list[Slice] = [
     ),
     Slice("IP addresses", addresses.build, addresses.check, _verify_addresses),
     Slice("primary IP", addresses.build_primary, _checked_with_addresses, _verify_primary),
+]
+
+#: Built and tested offline but not run (D35, on hold 2026-12-01). They go
+#: back into SLICES after "primary MACs", VLANs first (D22).
+ON_HOLD: list[Slice] = [
+    Slice("VLANs", vlans.build_vlans, vlans.check_vlans, _verify_vlans),
+    Slice("switchports", vlans.build_ports, _checked_with_vlans, _verify_ports),
 ]
 
 
