@@ -16,6 +16,9 @@ face: front                         # front | rear
 role: core-switch                   # required
 status: active                      # default: active
 management_interface: mgmt0         # optional; needed when there's no mgmt0 (D6)
+# Devices that may have the same addresses as this one, e.g. the device this
+# one replaces; list it on both (D33). Needs NETBOX_WRITE_TOKEN.
+shares_addresses_with: []           # e.g. [OOB-CORE]
 
 # Reference objects this run may create if NetBox doesn't have them (D4):
 # region, site, location, rack, role. Anything else missing is an error.

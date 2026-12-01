@@ -284,3 +284,40 @@ def test_skip_tls_verify_warns(
     monkeypatch.setenv("DIODE_SKIP_TLS_VERIFY", "false")
     warn_if_tls_verify_skipped()
     assert caplog.text == ""
+
+
+def test_a_write_slice_goes_through_the_netbox_api(
+    workdir: Path,
+    fake_netbox: FakeNetBox,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Shared addresses (D33): written, read back, never sent to Diode."""
+    caplog.set_level("INFO")
+    calls: list[str] = []
+
+    def write(inp: Any, reader: Any, writer: Any) -> list[str]:
+        calls.append("dry run" if writer is None else "write")
+        return ["shared address 10.1.0.1/24 (global) on Vlan10 created (#1)"]
+
+    def no_check(*args: Any) -> None:
+        pass
+
+    def verified(*args: Any) -> list[str]:
+        calls.append("verify")
+        return []
+
+    monkeypatch.setattr(
+        ingest, "SLICES", [ingest.Slice("shared", lambda inp: [], no_check, verified, write)]
+    )
+    rec = RecordingIngester()
+    monkeypatch.setattr(cli, "connect", lambda: rec)
+    assert cli.main(["ingest", "sw1.yaml"]) == cli.EXIT_OK
+    assert calls == ["write", "verify"]
+    assert rec.calls == []
+    assert "shared written through the NetBox API" in caplog.text
+
+    calls.clear()
+    assert cli.main(["ingest", "sw1.yaml", "--dry-run"]) == cli.EXIT_OK
+    assert calls == ["dry run"]
+    assert "dry run: shared address 10.1.0.1/24" in caplog.text

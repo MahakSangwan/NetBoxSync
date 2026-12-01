@@ -21,7 +21,7 @@ Environment:
 | Variable | Used by | |
 |---|---|---|
 | `NETBOX_URL`, `NETBOX_TOKEN` | `ping`, `check`, `import-types`, `ingest` | Read-only token is enough |
-| `NETBOX_WRITE_TOKEN` | `import-types` | Write access to device types, their templates and manufacturers (D26) |
+| `NETBOX_WRITE_TOKEN` | `import-types`; `ingest` of a device with `shares_addresses_with` | Write access to device types, their templates and manufacturers (D26), and to IP addresses (D33) |
 | `GITHUB_TOKEN` | `import-types` | Optional; only if GitHub rate-limits the library download |
 | `NETBOX_CA_FILE` | NetBox | CA or self-signed cert, if not publicly trusted |
 | `DIODE_TARGET` | `ping`, `ingest` | e.g. `grpc://netbox.example.net:8080/diode` |

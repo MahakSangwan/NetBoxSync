@@ -5,6 +5,9 @@ NetBox beforehand, and reads NetBox back afterwards. Slices are sent one at a
 time, each read back before the next, because Diode doesn't promise to apply
 a request in order: an interface applied before its device would create a
 placeholder device.
+
+A slice either builds Diode entities or, where Diode can't do the job, writes
+through the NetBox API with the write token itself (D1, D33).
 """
 
 from collections.abc import Callable, Sequence
@@ -15,6 +18,7 @@ from netboxsync import addresses, devices, interfaces
 from netboxsync.config import DeviceFile
 from netboxsync.inputs import FEXType, IngestInput, InterfaceView
 from netboxsync.netbox import CheckReport, NetBoxReader
+from netboxsync.netbox_write import AddressWriter
 from netboxsync.snapshot import GetterStatus, Snapshot
 
 
@@ -26,6 +30,11 @@ class Slice:
     #: Reads NetBox back until it matches, or the timeout (seconds); returns
     #: what still doesn't match.
     verify: Callable[[IngestInput, NetBoxReader, float], list[str]]
+    #: For a slice written through the NetBox API, not Diode: writes (no
+    #: writer: a dry run, nothing written) and returns what it wrote.
+    write: (
+        Callable[[IngestInput, NetBoxReader, Callable[[], AddressWriter] | None], list[str]] | None
+    ) = None
 
 
 def _verify_device(inp: IngestInput, reader: NetBoxReader, timeout: float) -> list[str]:
@@ -46,6 +55,14 @@ def _verify_addresses(inp: IngestInput, reader: NetBoxReader, timeout: float) ->
     return addresses.verify(inp, reader, timeout=timeout)
 
 
+def _verify_shared(inp: IngestInput, reader: NetBoxReader, timeout: float) -> list[str]:
+    return addresses.verify(inp, reader, timeout=timeout, shared=True)
+
+
+def _nothing_for_diode(inp: IngestInput) -> list[Any]:
+    return []
+
+
 def _verify_primary(inp: IngestInput, reader: NetBoxReader, timeout: float) -> list[str]:
     return addresses.verify_primary(inp, reader, timeout=timeout)
 
@@ -58,6 +75,14 @@ def _checked_with_addresses(inp: IngestInput, reader: NetBoxReader, report: Chec
 SLICES: list[Slice] = [
     Slice("devices", devices.build, devices.check, _verify_device),
     Slice("interfaces", interfaces.build, interfaces.check, _verify_interfaces),
+    # Never through Diode, which would move the other device's copy (D33).
+    Slice(
+        "shared IP addresses",
+        _nothing_for_diode,
+        _checked_with_addresses,
+        _verify_shared,
+        write=addresses.write_shared,
+    ),
     Slice("IP addresses", addresses.build, addresses.check, _verify_addresses),
     Slice("primary IP", addresses.build_primary, _checked_with_addresses, _verify_primary),
 ]
@@ -105,4 +130,10 @@ def resolve(
     view = InterfaceView(
         templates=templates, current=current, current_lags=current_lags, fexes=tuple(fexes)
     )
-    return IngestInput(device_file, snapshot, device_type, view)
+    return IngestInput(
+        device_file,
+        snapshot,
+        device_type,
+        view,
+        shared_addresses=addresses.find_shared(inp, reader),
+    )

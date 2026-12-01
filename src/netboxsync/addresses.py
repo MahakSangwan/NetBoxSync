@@ -7,9 +7,11 @@ addresses get role `secondary`. IPv6 link-local addresses are left out: they
 aren't routable, and a hand-set fe80::1 repeats on every interface.
 
 Diode identifies an address by host address and VRF alone, so an address
-another device already has would be moved off it. `check` makes that an
-error for now; shared (anycast) addresses get their own write-token path
-when the first one turns up (D32). No prefixes: those come from BlueCat later.
+another device already has would be moved off it: `check` makes that an
+error. Devices listed under each other's `shares_addresses_with` (a
+replacement and the device it replaces) may have the same address: those
+addresses go through the NetBox API with the write token, on both devices,
+never through Diode (D33). No prefixes: those come from BlueCat later.
 
 The primary IP is its own slice, sent after the addresses have been read
 back: NetBox only takes a primary IP that's already on one of the device's
@@ -19,6 +21,7 @@ else `mgmt0` if it has an address, else the check fails.
 
 import ipaddress
 import logging
+import os
 import time
 from collections import Counter
 from collections.abc import Callable
@@ -29,7 +32,8 @@ from netboxlabs.diode.sdk.ingester import VRF, Device, Entity, Interface, IPAddr
 
 from netboxsync.diode import TAG
 from netboxsync.inputs import IngestInput
-from netboxsync.netbox import CheckReport, IPAddressRecord, NetBoxReader
+from netboxsync.netbox import CheckReport, IPAddressRecord, NetBoxError, NetBoxReader
+from netboxsync.netbox_write import NETBOX_WRITE_TOKEN_ENV, AddressWriter
 from netboxsync.snapshot import GetterStatus
 
 log = logging.getLogger(__name__)
@@ -99,7 +103,116 @@ def _ip(inp: IngestInput, a: PlannedAddress, *, tags: bool = True) -> Any:
 
 
 def build(inp: IngestInput) -> list[Any]:
-    return [Entity(ip_address=_ip(inp, a)) for a in plan(inp)]
+    """Every address but the shared ones (D33), which Diode would move."""
+    return [Entity(ip_address=_ip(inp, a)) for a in plan(inp) if not is_shared(inp, a)]
+
+
+# -- shared addresses (D33) ------------------------------------------------
+
+
+def is_shared(inp: IngestInput, a: PlannedAddress) -> bool:
+    return (a.host, a.vrf) in inp.shared_addresses
+
+
+def _host(r: IPAddressRecord) -> str:
+    return str(ipaddress.ip_interface(r.address).ip)
+
+
+def _paired(inp: IngestInput, r: IPAddressRecord) -> bool:
+    """Whether `r` is on a device this one may share addresses with."""
+    listed = {n.lower() for n in inp.device_file.shares_addresses_with}
+    return r.device is not None and r.device.lower() in listed
+
+
+def _device_id(inp: IngestInput, reader: NetBoxReader) -> int | None:
+    found = reader.devices(chassis_serial=inp.facts.serial_number)
+    return found[0].id if len(found) == 1 else None
+
+
+def find_shared(inp: IngestInput, reader: NetBoxReader) -> frozenset[tuple[str, str | None]]:
+    """The addresses NetBox also has, in the same VRF, on a listed device."""
+    if not inp.device_file.shares_addresses_with or not collected(inp):
+        return frozenset()
+    planned = {(a.host, a.vrf) for a in plan(inp)}
+    if not planned:
+        return frozenset()
+    own = _device_id(inp, reader)
+    return frozenset(
+        key
+        for r in reader.ip_addresses(addresses=sorted({host for host, _ in planned}))
+        if (key := (_host(r), r.vrf)) in planned and r.device_id != own and _paired(inp, r)
+    )
+
+
+def write_shared(
+    inp: IngestInput,
+    reader: NetBoxReader,
+    writer: Callable[[], AddressWriter] | None,
+) -> list[str]:
+    """Create or fix this device's copy of each shared address (D33).
+
+    Only this device's copies are touched. `writer` None is a dry run: what
+    would be written is returned and nothing is. Returns what was written.
+    """
+    todo = [a for a in plan(inp) if is_shared(inp, a)]
+    if not todo:
+        return []
+    device_id = _device_id(inp, reader)
+    if device_id is None:
+        raise NetBoxError(f"device with chassis serial {inp.facts.serial_number!r} not found")
+    interface_ids = {i.name: i.id for i in reader.interfaces(device_id)}
+    have = {(_host(r), r.vrf): r for r in reader.ip_addresses(device_id=device_id)}
+    client = writer() if writer is not None else None
+    verb = "" if client is not None else "would be "
+    done = []
+    for a in todo:
+        interface_id = interface_ids.get(a.interface)
+        if interface_id is None:
+            raise NetBoxError(f"interface {a.interface} isn't in NetBox; it holds {a.address}")
+        where = f"{a.address} ({a.vrf or 'global'}) on {a.interface}"
+        r = have.get((a.host, a.vrf))
+        if r is None:
+            fields: dict[str, Any] = {
+                "address": a.address,
+                "vrf": {"name": a.vrf} if a.vrf else None,
+                "assigned_object_type": "dcim.interface",
+                "assigned_object_id": interface_id,
+                "tags": [{"name": TAG}],
+            }
+            if a.secondary:
+                fields["role"] = SECONDARY
+            if client is not None:
+                new_id = _create(client, fields)
+                done.append(f"shared address {where} created (#{new_id})")
+            else:
+                done.append(f"shared address {where} would be created")
+            continue
+        changes: dict[str, Any] = {}
+        if r.address != a.address:
+            changes["address"] = a.address
+        if r.interface != a.interface:
+            changes["assigned_object_type"] = "dcim.interface"
+            changes["assigned_object_id"] = interface_id
+        if a.secondary and r.role != SECONDARY:
+            changes["role"] = SECONDARY
+        if changes:
+            if client is not None:
+                client.update_ip_address(r.id, changes)
+            done.append(f"shared address {where} {verb}updated (#{r.id}: {', '.join(changes)})")
+    return done
+
+
+def _create(client: AddressWriter, fields: dict[str, Any]) -> int:
+    try:
+        return client.create_ip_address(fields)
+    except NetBoxError as exc:
+        if "Duplicate IP address" not in str(exc):
+            raise
+        raise NetBoxError(
+            f"{exc}. A shared address needs ENFORCE_GLOBAL_UNIQUE turned off in NetBox "
+            "(global table; Admin > Configuration revisions) or enforce_unique off on the "
+            "VRF (D33)"
+        ) from exc
 
 
 # -- checking --------------------------------------------------------------
@@ -130,24 +243,28 @@ def check(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
                 "NetBox would keep only one"
             )
 
-    device = reader.devices(chassis_serial=inp.facts.serial_number)
-    device_id = device[0].id if len(device) == 1 else None
+    device_id = _device_id(inp, reader)
     hostname = inp.facts.hostname
     known: dict[str, list[IPAddressRecord]] = {}
     for r in reader.ip_addresses(addresses=[a.host for a in planned]) if planned else []:
-        known.setdefault(str(ipaddress.ip_interface(r.address).ip), []).append(r)
+        known.setdefault(_host(r), []).append(r)
     creates = updates = 0
+    shared: dict[tuple[str, str | None], PlannedAddress] = {}
     for a in planned:
         same = [r for r in known.get(a.host, []) if r.vrf == a.vrf]
         others = [r for r in same if r.device_id is not None and r.device_id != device_id]
-        if others:
+        foreign = [r for r in others if not _paired(inp, r)]
+        if foreign:
             report.errors.append(
                 f"address {a.address} ({a.vrf or 'global'}) on {a.interface} is already "
-                + ", ".join(_where(r) for r in others)
-                + ": Diode would move it to this device. A shared (anycast) address needs the "
-                "write-token path, not built yet; a reused name for a site-local VRF needs "
-                "that VRF listed as site-local (D32)"
+                + ", ".join(_where(r) for r in foreign)
+                + ": Diode would move it to this device. If the two devices really both have "
+                "it (e.g. one replaces the other), list each under the other's "
+                "shares_addresses_with (D33); a reused name for a site-local VRF needs that "
+                "VRF listed as site-local (D32)"
             )
+        elif others:
+            shared[(a.host, a.vrf)] = a
         elif same:
             updates += 1
         else:
@@ -156,6 +273,24 @@ def check(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
         report.creates.append(f"{creates} IP address(es)")
     if updates:
         report.updates.append(f"{updates} IP address(es) already in NetBox")
+    if shared:
+        peers = sorted(
+            {
+                r.device
+                for key in shared
+                for r in known.get(key[0], [])
+                if r.vrf == key[1] and r.device and _paired(inp, r)
+            }
+        )
+        report.updates.append(
+            f"{len(shared)} address(es) shared with {', '.join(peers)}, written through the "
+            "NetBox API with the write token, not Diode (D33): "
+            + ", ".join(f"{a.address} {a.interface}" for a in list(shared.values())[:10])
+        )
+        if not os.environ.get(NETBOX_WRITE_TOKEN_ENV):
+            report.errors.append(
+                f"shared addresses are written with {NETBOX_WRITE_TOKEN_ENV}, which isn't set"
+            )
     vrfs = sorted({a.vrf for a in planned if a.vrf})
     if vrfs:
         report.updates.append(f"VRFs (shared by name, created if missing): {', '.join(vrfs)}")
@@ -163,9 +298,7 @@ def check(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
     if device_id is not None:
         wanted = {(a.host, a.vrf) for a in planned}
         stale = [
-            r
-            for r in reader.ip_addresses(device_id=device_id)
-            if (str(ipaddress.ip_interface(r.address).ip), r.vrf) not in wanted
+            r for r in reader.ip_addresses(device_id=device_id) if (_host(r), r.vrf) not in wanted
         ]
         if stale:
             report.warnings.append(
@@ -174,7 +307,7 @@ def check(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
                 + ", ".join(f"{r.address} {r.interface}" for r in stale[:10])
             )
 
-    _check_primary(inp, planned, report)
+    _check_primary(inp, planned, set(shared), report)
 
 
 def _check_against_interfaces(
@@ -217,11 +350,24 @@ def primary(inp: IngestInput) -> Primary | None:
     return Primary(chosen, ip4, ip6)
 
 
-def _check_primary(inp: IngestInput, planned: list[PlannedAddress], report: CheckReport) -> None:
+def _check_primary(
+    inp: IngestInput,
+    planned: list[PlannedAddress],
+    shared: set[tuple[str, str | None]],
+    report: CheckReport,
+) -> None:
     p = primary(inp)
     if p is not None:
-        chosen = ", ".join(a.address for a in (p.ip4, p.ip6) if a)
-        report.updates.append(f"primary IP: {chosen} on {p.interface}")
+        chosen = [a for a in (p.ip4, p.ip6) if a]
+        for a in chosen:
+            if (a.host, a.vrf) in shared:
+                report.errors.append(
+                    f"primary IP {a.address} is shared with another device: Diode would set "
+                    "the other device's copy (D33). Use a management address of its own"
+                )
+        report.updates.append(
+            f"primary IP: {', '.join(a.address for a in chosen)} on {p.interface}"
+        )
         return
     configured = inp.device_file.management_interface
     with_addresses = sorted({a.interface for a in planned if not a.secondary})
@@ -279,8 +425,10 @@ def verify(
     interval: float = 3.0,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
+    shared: bool = False,
 ) -> list[str]:
-    planned = plan(inp)
+    """Read the addresses back: the shared ones (D33), or the rest."""
+    planned = [a for a in plan(inp) if is_shared(inp, a) == shared]
     if not planned:
         return []
 
@@ -288,10 +436,7 @@ def verify(
         device = reader.devices(chassis_serial=inp.facts.serial_number)
         if len(device) != 1:
             return [f"device with chassis serial {inp.facts.serial_number!r} not found"]
-        have = {
-            (str(ipaddress.ip_interface(r.address).ip), r.vrf): r
-            for r in reader.ip_addresses(device_id=device[0].id)
-        }
+        have = {(_host(r), r.vrf): r for r in reader.ip_addresses(device_id=device[0].id)}
         problems = []
         for a in planned:
             r = have.get((a.host, a.vrf))

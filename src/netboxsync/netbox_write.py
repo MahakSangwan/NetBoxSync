@@ -1,8 +1,10 @@
-"""The only direct writes to NetBox: importing device types (D29).
+"""The only direct writes to NetBox, where Diode can't do the job (D1, D26).
 
-Diode can't create component templates (its DeviceType has no interfaces,
-console ports or bays), so device types are written through the NetBox API
-with NETBOX_WRITE_TOKEN (D26). Everything else still goes through Diode.
+- Device types (D29): Diode's DeviceType has no component templates.
+- Shared addresses (D33): Diode keeps one IP address per host address and
+  VRF, so a second device's copy would move the first device's.
+
+Both use NETBOX_WRITE_TOKEN. Everything else goes through Diode.
 """
 
 from collections.abc import Callable
@@ -12,7 +14,7 @@ import pynetbox
 
 from netboxsync.netbox import NetBoxError, api_from_env
 
-#: Token with write access; used only by import-types (and, later, prune).
+#: Token with write access: import-types, shared addresses (and, later, prune).
 NETBOX_WRITE_TOKEN_ENV = "NETBOX_WRITE_TOKEN"
 
 #: Template kinds by their pynetbox endpoint name under dcim.
@@ -43,6 +45,12 @@ class NetBoxWriter(Protocol):
     def delete_device_type(self, type_id: int) -> None:
         """Delete a device type and (NetBox cascades) its templates."""
         ...
+
+
+class AddressWriter(Protocol):
+    def create_ip_address(self, fields: dict[str, Any]) -> int: ...
+
+    def update_ip_address(self, address_id: int, fields: dict[str, Any]) -> None: ...
 
 
 class PynetboxWriter:
@@ -90,6 +98,19 @@ class PynetboxWriter:
                 record.delete()
 
         self._call(f"deleting device type #{type_id}", delete)
+
+    def create_ip_address(self, fields: dict[str, Any]) -> int:
+        record = self._call(
+            f"creating IP address {fields.get('address')}",
+            lambda: self._api.ipam.ip_addresses.create(**fields),
+        )
+        return int(record.id)
+
+    def update_ip_address(self, address_id: int, fields: dict[str, Any]) -> None:
+        self._call(
+            f"updating IP address #{address_id}",
+            lambda: self._api.ipam.ip_addresses.update([{"id": address_id, **fields}]),
+        )
 
     @staticmethod
     def _call[T](what: str, call: Callable[[], T]) -> T:

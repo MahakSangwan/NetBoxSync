@@ -317,10 +317,14 @@ def _ingest(args: argparse.Namespace) -> int:
     run_id = new_run_id()
     if args.dry_run:
         dry = DryRunIngester(args.dry_run_dir)
-        sent = sum(
-            send(dry, s.build(inp), run_id=run_id, device_label=label, snapshot=path)
-            for s in ingest.SLICES
-        )
+        sent = 0
+        for s in ingest.SLICES:
+            if s.write is not None:
+                if reader is not None:
+                    for action in s.write(inp, reader, None):
+                        log.info("%s: dry run: %s", label, action)
+                continue
+            sent += send(dry, s.build(inp), run_id=run_id, device_label=label, snapshot=path)
         if sent:
             log.info("%s: dry run, %d request(s) written to %s", label, sent, args.dry_run_dir)
         return EXIT_OK
@@ -329,12 +333,23 @@ def _ingest(args: argparse.Namespace) -> int:
     client = connect()
     try:
         for s in ingest.SLICES:
-            entities = s.build(inp)
-            if not entities:
-                log.info("%s: %s: nothing to send", label, s.name)
-                continue
-            send(client, entities, run_id=run_id, device_label=label, snapshot=path)
-            log.info("%s: %s accepted by Diode (run %s); reading it back", label, s.name, run_id)
+            if s.write is not None:
+                written = s.write(inp, reader, PynetboxWriter.from_env)
+                if not written:
+                    log.info("%s: %s: nothing to write", label, s.name)
+                    continue
+                for action in written:
+                    log.info("%s: %s", label, action)
+                log.info("%s: %s written through the NetBox API; reading it back", label, s.name)
+            else:
+                entities = s.build(inp)
+                if not entities:
+                    log.info("%s: %s: nothing to send", label, s.name)
+                    continue
+                send(client, entities, run_id=run_id, device_label=label, snapshot=path)
+                log.info(
+                    "%s: %s accepted by Diode (run %s); reading it back", label, s.name, run_id
+                )
             problems = s.verify(inp, reader, args.verify_timeout)
             if problems:
                 for problem in problems[:MAX_PROBLEMS]:
