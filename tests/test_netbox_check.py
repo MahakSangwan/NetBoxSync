@@ -12,6 +12,7 @@ from netboxsync.netbox import (
     DeviceTypeRecord,
     InterfaceRecord,
     IPAddressRecord,
+    MACAddressRecord,
     Ref,
     VRFRecord,
     check_device_file,
@@ -33,6 +34,7 @@ class FakeNetBox:
         interfaces: dict[int, list[InterfaceRecord]] | None = None,
         ip_addresses: list[IPAddressRecord] | None = None,
         vrfs: list[VRFRecord] | None = None,
+        macs: dict[int, list[MACAddressRecord]] | None = None,
     ) -> None:
         self.objects = objects
         self.device_list = devices or []
@@ -44,6 +46,8 @@ class FakeNetBox:
         self.interface_list = interfaces or {}
         self.ip_list = ip_addresses or []
         self.vrf_list = vrfs or []
+        #: device id -> MAC addresses
+        self.mac_list = macs or {}
 
     def find(
         self, kind: Creatable, name: str, *, site_id: int | None = None, ignore_case: bool = False
@@ -108,6 +112,9 @@ class FakeNetBox:
 
     def vrfs(self, names: Sequence[str]) -> list[VRFRecord]:
         return [v for v in self.vrf_list if v.name in names]
+
+    def mac_addresses(self, device_id: int) -> list[MACAddressRecord]:
+        return list(self.mac_list.get(device_id, []))
 
 
 #: The type of the conftest device, as import-types leaves it in NetBox.

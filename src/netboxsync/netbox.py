@@ -98,6 +98,8 @@ class InterfaceRecord:
     parent: str | None
     #: The LAG (port-channel) it's a member of.
     lag: str | None = None
+    #: Its primary MAC address, upper case.
+    primary_mac: str | None = None
 
 
 @dataclass(frozen=True)
@@ -111,6 +113,15 @@ class IPAddressRecord:
     #: The device and interface it's assigned to, if it's on a device interface.
     device_id: int | None
     device: str | None
+    interface: str | None
+
+
+@dataclass(frozen=True)
+class MACAddressRecord:
+    id: int
+    #: Upper case, colon separated, as NetBox writes it.
+    mac: str
+    #: The interface it's assigned to, if it's on a device interface.
     interface: str | None
 
 
@@ -175,6 +186,10 @@ class NetBoxReader(Protocol):
 
     def vrfs(self, names: Sequence[str]) -> list[VRFRecord]:
         """VRFs with any of these names (exact)."""
+        ...
+
+    def mac_addresses(self, device_id: int) -> list[MACAddressRecord]:
+        """The MAC addresses on a device's interfaces."""
         ...
 
 
@@ -330,6 +345,23 @@ class PynetboxReader:
             for r in (dict(x) for x in records)
         ]
 
+    def mac_addresses(self, device_id: int) -> list[MACAddressRecord]:
+        records = self._list(
+            "MAC addresses", partial(self._api.dcim.mac_addresses.filter, device_id=device_id)
+        )
+        found = []
+        for r in (dict(x) for x in records):
+            assigned = r.get("assigned_object")
+            on_interface = r.get("assigned_object_type") == "dcim.interface"
+            found.append(
+                MACAddressRecord(
+                    id=r["id"],
+                    mac=str(r["mac_address"]).upper(),
+                    interface=_nested(assigned) if on_interface else None,
+                )
+            )
+        return found
+
     @staticmethod
     def _list(what: str, query: Callable[[], Any]) -> list[Any]:
         try:
@@ -409,6 +441,7 @@ def _interface(data: dict[str, Any]) -> InterfaceRecord:
         description=data.get("description") or "",
         parent=_nested(data.get("parent")),
         lag=_nested(data.get("lag")),
+        primary_mac=_nested(data.get("primary_mac_address"), "mac_address"),
     )
 
 

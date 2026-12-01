@@ -14,7 +14,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from netboxsync import addresses, devices, interfaces
+from netboxsync import addresses, devices, interfaces, macs
 from netboxsync.config import DeviceFile
 from netboxsync.inputs import FEXType, IngestInput, InterfaceView
 from netboxsync.netbox import CheckReport, NetBoxReader
@@ -55,6 +55,18 @@ def _verify_addresses(inp: IngestInput, reader: NetBoxReader, timeout: float) ->
     return addresses.verify(inp, reader, timeout=timeout)
 
 
+def _verify_macs(inp: IngestInput, reader: NetBoxReader, timeout: float) -> list[str]:
+    return macs.verify(inp, reader, timeout=timeout)
+
+
+def _verify_primary_macs(inp: IngestInput, reader: NetBoxReader, timeout: float) -> list[str]:
+    return macs.verify_primary(inp, reader, timeout=timeout)
+
+
+def _checked_with_macs(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
+    """The primary MACs are checked with the MAC addresses."""
+
+
 def _verify_vrfs(inp: IngestInput, reader: NetBoxReader, timeout: float) -> list[str]:
     return addresses.verify_vrfs(inp, reader, timeout=timeout)
 
@@ -79,6 +91,9 @@ def _checked_with_addresses(inp: IngestInput, reader: NetBoxReader, report: Chec
 SLICES: list[Slice] = [
     Slice("devices", devices.build, devices.check, _verify_device),
     Slice("interfaces", interfaces.build, interfaces.check, _verify_interfaces),
+    Slice("MAC addresses", macs.build, macs.check, _verify_macs),
+    # NetBox only takes a primary MAC already assigned to the interface.
+    Slice("primary MACs", macs.build_primary, _checked_with_macs, _verify_primary_macs),
     # Before any address: a VRF that enforces unique space refuses a shared one.
     Slice("VRFs", addresses.build_vrfs, _checked_with_addresses, _verify_vrfs),
     # Never through Diode, which would move the other device's copy (D33).

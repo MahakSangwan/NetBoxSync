@@ -257,6 +257,8 @@ def test_slices_run_in_order() -> None:
     assert [s.name for s in ingest.SLICES] == [
         "devices",
         "interfaces",
+        "MAC addresses",
+        "primary MACs",
         "VRFs",
         "shared IP addresses",
         "IP addresses",

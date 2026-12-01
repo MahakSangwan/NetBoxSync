@@ -177,7 +177,7 @@ def verify_vrfs(
                 problems.append(f"VRF {name!r} still has enforce_unique on")
         return problems
 
-    return _poll(compare, timeout, interval, sleep, clock)
+    return poll(compare, timeout, interval, sleep, clock)
 
 
 # -- shared addresses (D33) ------------------------------------------------
@@ -472,7 +472,7 @@ def build_primary(inp: IngestInput) -> list[Any]:
 # -- verifying ---------------------------------------------------------------
 
 
-def _poll(
+def poll(
     compare: Callable[[], list[str]],
     timeout: float,
     interval: float,
@@ -522,7 +522,7 @@ def verify(
                 problems.append(f"address {a.address} role is {r.role!r}, expected 'secondary'")
         return problems
 
-    return _poll(compare, timeout, interval, sleep, clock)
+    return poll(compare, timeout, interval, sleep, clock)
 
 
 def verify_primary(
@@ -549,4 +549,4 @@ def verify_primary(
                 problems.append(f"device {field} is {have!r}, expected {want.address!r}")
         return problems
 
-    return _poll(compare, timeout, interval, sleep, clock)
+    return poll(compare, timeout, interval, sleep, clock)

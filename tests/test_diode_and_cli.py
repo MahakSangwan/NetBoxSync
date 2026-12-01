@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -8,7 +9,7 @@ from netboxlabs.diode.sdk.ingester import Entity, Site, Tag
 
 from netboxsync import cli, ingest, netbox
 from netboxsync.diode import TAG, DryRunIngester, IngestError, send, warn_if_tls_verify_skipped
-from netboxsync.netbox import InterfaceRecord, IPAddressRecord, VRFRecord
+from netboxsync.netbox import InterfaceRecord, IPAddressRecord, MACAddressRecord, VRFRecord
 from netboxsync.snapshot import write_snapshot
 from tests.test_devices import record
 from tests.test_netbox_check import NETBOX, FakeNetBox
@@ -200,8 +201,8 @@ def test_ingest_reads_the_device_back(
     rec = Applying(fake_netbox)
     monkeypatch.setattr(cli, "connect", lambda: rec)
     assert cli.main(["ingest", "sw1.yaml"]) == cli.EXIT_OK
-    # device, interfaces, VRFs, addresses, primary IP: one request each, in order
-    assert [len(entities) for entities, _ in rec.calls] == [1, 3, 1, 2, 1]
+    # device, interfaces, MACs, primary MACs, VRFs, addresses, primary IP: in order
+    assert [len(entities) for entities, _ in rec.calls] == [1, 3, 1, 1, 1, 2, 1]
 
 
 class Applying(RecordingIngester):
@@ -215,7 +216,21 @@ class Applying(RecordingIngester):
         for entity in entities:
             if entity.HasField("device"):
                 self.netbox.device_list = [record()]
-            if entity.HasField("interface"):
+            if entity.HasField("mac_address"):
+                m = entity.mac_address
+                macs = self.netbox.mac_list.setdefault(100, [])
+                macs.append(
+                    MACAddressRecord(len(macs) + 1, m.mac_address, m.assigned_object_interface.name)
+                )
+            if entity.HasField("interface") and entity.interface.HasField("primary_mac_address"):
+                i = entity.interface
+                self.netbox.interface_list[100] = [
+                    replace(r, primary_mac=i.primary_mac_address.mac_address)
+                    if r.name == i.name
+                    else r
+                    for r in self.netbox.interface_list[100]
+                ]
+            elif entity.HasField("interface"):
                 i = entity.interface
                 self.netbox.interface_list.setdefault(100, []).append(
                     InterfaceRecord(
