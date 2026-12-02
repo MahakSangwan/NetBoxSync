@@ -140,7 +140,7 @@ def test_a_neighbour_in_netbox_gets_a_cable() -> None:
     assert (a.object_interface.name, a.object_interface.device.name) == ("Ethernet1/1", ME)
     assert (b.object_interface.name, b.object_interface.device.name) == ("Ethernet1/49", SW2.name)
     assert b.object_interface.device.site.name == "SFO-DC01"
-    assert entity.cable.status == "active"
+    assert entity.cable.status == "connected"  # not "active": NetBox refuses it
 
 
 def test_the_port_as_reported_wins_over_the_expanded_one() -> None:

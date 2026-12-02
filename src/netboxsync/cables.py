@@ -59,7 +59,9 @@ from netboxsync.netbox_write import CableWriter
 from netboxsync.settings import strip_domain
 from netboxsync.snapshot import GetterStatus, Snapshot
 
-ACTIVE = "active"
+#: NetBox 4.6 `LinkStatusChoices`: connected, planned, decommissioning. The docs call
+#: it "Active", but the value is "connected" (dcim/choices.py).
+CONNECTED = "connected"
 PLANNED = "planned"
 #: How a placeholder is told from a device (D41), with status planned.
 PLACEHOLDER_PREFIX = "placeholder:"
@@ -646,7 +648,7 @@ def build(inp: IngestInput) -> list[Any]:
                 b_terminations=[
                     end(Device(name=link.device, site=Site(name=link.site)), link.port)
                 ],
-                status=ACTIVE,
+                status=CONNECTED,
                 tags=[TAG],
             )
         )
