@@ -81,6 +81,31 @@ def test_a_dot_in_a_hostname_isnt_a_domain() -> None:
     assert names("sw-1.1-new", "SW-1", "SW-1.1-NEW.company.com") == ["SW-1.1-NEW.company.com"]
 
 
+def test_listed_domains_settle_what_dots_cant() -> None:
+    netbox_names = ("SW-1.company.com", "SW-1.1-NEW.company.com")
+    found = [far(n, x) for n, x in enumerate(netbox_names, start=500)]
+    # Without domains "sw-1" could be either; with them it's SW-1.
+    assert len(cables.match("sw-1", found)) == 2
+    assert [d.name for d in cables.match("sw-1", found, ("company.com",))] == ["SW-1.company.com"]
+    # A neighbour's FQDN in another listed domain than NetBox's.
+    other = [far(600, "SW-1.1-NEW.corp.company.com")]
+    domains = ("company.com", "corp.company.com")
+    assert cables.match("sw-1.1-new.company.com", other, domains) == other
+
+
+def test_resolve_looks_up_the_name_without_its_domain() -> None:
+    r = reader(others=[far(200, "SW-1.1-NEW.corp.company.com")], ports={200: SW2_PORTS})
+    inp = ingest.resolve(
+        device_file(),
+        snap(nb("Ethernet1/1", "SW-1.1-NEW.company.com", "Eth1/49")),
+        r,
+        domains=("company.com", "corp.company.com"),
+    )
+    assert [str(link) for link in cables.plan(inp).links] == [
+        "Ethernet1/1 <-> SW-1.1-NEW.corp.company.com Ethernet1/49"
+    ]
+
+
 def test_the_same_name_wins() -> None:
     assert names("sw-1.1-new", "SW-1.1-NEW", "SW-1.1-NEW.company.com") == ["SW-1.1-NEW"]
 

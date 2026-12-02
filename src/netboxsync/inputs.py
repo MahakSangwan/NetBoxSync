@@ -79,6 +79,8 @@ class IngestInput:
     #: NetBox devices by neighbour name (domain and brackets removed, lower
     #: case); None when NetBox wasn't read (D41).
     neighbours: Mapping[str, tuple[FarDevice, ...]] | None = None
+    #: Domains a hostname may end with, from the settings file (D42).
+    domains: tuple[str, ...] = ()
 
     @property
     def driver(self) -> Driver:

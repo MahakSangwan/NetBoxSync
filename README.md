@@ -54,6 +54,16 @@ Custom Fields**; `check` fails without them:
   mode as the device reports it (`access`, `trunk`, `fex-fabric`, `routed`,
   ...), which NetBox's 802.1Q mode can't hold for routed or fabric ports.
 
+Run-wide settings go in `netboxsync.yaml` in the directory you run from
+(D42), next to `./device-types`; without it the defaults apply. `check` and
+`ingest` log "using settings in netboxsync.yaml" when they find it.
+
+```yaml
+domains:            # your DNS domains, stripped from neighbour names (D41)
+  - company.com
+  - corp.company.com
+```
+
 ## Usage
 
 ```

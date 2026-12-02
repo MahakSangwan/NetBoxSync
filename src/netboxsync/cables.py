@@ -43,6 +43,7 @@ from netboxsync.netbox import (
     NetBoxReader,
 )
 from netboxsync.netbox_write import CableWriter
+from netboxsync.settings import strip_domain
 from netboxsync.snapshot import GetterStatus
 
 ACTIVE = "active"
@@ -80,20 +81,27 @@ def _dotted_prefixes(name: str) -> list[str]:
     return [".".join(parts[: i + 1]) for i in range(len(parts))]
 
 
-def match(name: str, devices: list[DeviceRecord]) -> list[DeviceRecord]:
-    """The NetBox devices a neighbour's (clean) name may be (D41).
+def match(
+    name: str, devices: list[DeviceRecord], domains: tuple[str, ...] = ()
+) -> list[DeviceRecord]:
+    """The NetBox devices a neighbour's (clean) name may be (D41, D42).
 
-    The domain can't be told from a dotted hostname ("SW-1.1-NEW.company.com"),
-    so names are compared whole: the same name; else NetBox names that start
-    with the neighbour's and a dot (NetBox has the FQDN, the neighbour said
-    less); else the longest NetBox name that, with a dot, starts the
-    neighbour's (the neighbour sent its FQDN).
+    A domain can't be told from a dotted hostname ("SW-1.1-NEW.company.com")
+    unless the settings list it. In order: the same name; the same name once
+    a listed domain is stripped from both; NetBox names that start with the
+    neighbour's and a dot (NetBox has the FQDN, the neighbour said less); the
+    longest NetBox name that, with a dot, starts the neighbour's (the
+    neighbour sent its FQDN).
     """
     key = name.lower()
     exact = [d for d in devices if d.name.lower() == key]
     if exact:
         return exact
-    # NetBox has the whole of the neighbour's name, and more: a domain.
+    if domains:
+        short = strip_domain(key, domains)
+        same = [d for d in devices if strip_domain(d.name.lower(), domains) == short]
+        if same:
+            return same
     longer = [d for d in devices if d.name.lower().startswith(key + ".")]
     if longer:
         return longer
@@ -288,7 +296,10 @@ def resolve(inp: IngestInput, reader: NetBoxReader) -> dict[str, tuple[FarDevice
         for prefix in _dotted_prefixes(name):
             seen.update((d.id, d) for d in reader.devices(name=prefix))
         seen.update((d.id, d) for d in reader.devices(name_prefix=name + "."))
-        records = match(name, list(seen.values()))
+        short = strip_domain(name, inp.domains)
+        if short != name:
+            seen.update((d.id, d) for d in reader.devices(name_prefix=short + "."))
+        records = match(name, list(seen.values()), inp.domains)
         result[name] = tuple(
             FarDevice(d, {i.name: i for i in reader.interfaces(d.id)}) for d in records
         )

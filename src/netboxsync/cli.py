@@ -34,6 +34,7 @@ from netboxsync.netbox import (
     check_device_file,
 )
 from netboxsync.netbox_write import PynetboxWriter
+from netboxsync.settings import load_settings
 from netboxsync.snapshot import (
     GetterStatus,
     Snapshot,
@@ -296,6 +297,7 @@ def _check_command(args: argparse.Namespace) -> int:
     paths = device_paths(args.device_files)
     if args.snapshot != "latest" and len(paths) != 1:
         raise ConfigError("--snapshot FILE needs exactly one device file")
+    args.settings = load_settings()
     return _over_devices(paths, "checked", lambda runs: _check_runs(args, runs))
 
 
@@ -305,7 +307,9 @@ def _check_runs(args: argparse.Namespace, runs: list[DeviceRun]) -> None:
         assert run.device_file is not None
         try:
             _, snapshot = _snapshot(args, run.device_file, run.label)
-            inp: IngestInput | None = resolve(run.device_file, snapshot, reader)
+            inp: IngestInput | None = resolve(
+                run.device_file, snapshot, reader, domains=args.settings.domains
+            )
         except SnapshotError as exc:
             if args.snapshot != "latest":
                 log.error("%s: %s", run.label, exc)
@@ -557,6 +561,7 @@ def _ingest(args: argparse.Namespace) -> int:
     paths = device_paths(args.device_files)
     if args.snapshot != "latest" and (len(paths) != 1 or not args.no_collect):
         raise ConfigError("--snapshot FILE needs --no-collect and exactly one device file")
+    args.settings = load_settings()
     return _over_devices(paths, "ingested", lambda runs: _run_ingest(args, runs))
 
 
@@ -618,7 +623,7 @@ def _ingest_one(
     assert run.snapshot is not None
     assert run.snapshot_path is not None
     label, path = run.label, run.snapshot_path
-    inp = resolve(run.device_file, run.snapshot, reader)
+    inp = resolve(run.device_file, run.snapshot, reader, domains=args.settings.domains)
     if reader is not None and _check(run.device_file, label, inp, reader) != EXIT_OK:
         run.failed_at = "check"
         return False

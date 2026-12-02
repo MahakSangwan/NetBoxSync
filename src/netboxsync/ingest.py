@@ -144,10 +144,14 @@ def check_snapshot(inp: IngestInput, reader: NetBoxReader, report: CheckReport) 
 
 
 def resolve(
-    device_file: DeviceFile, snapshot: Snapshot, reader: NetBoxReader | None
+    device_file: DeviceFile,
+    snapshot: Snapshot,
+    reader: NetBoxReader | None,
+    *,
+    domains: tuple[str, ...] = (),
 ) -> IngestInput:
     """The ingest input, with what NetBox has (when there's a reader)."""
-    inp = IngestInput(device_file, snapshot)
+    inp = IngestInput(device_file, snapshot, domains=domains)
     if reader is None:
         return inp
     found = devices.netbox_device_types(inp, reader)
@@ -191,5 +195,6 @@ def resolve(
         shared_addresses=addresses.find_shared(inp, reader),
         vlans=tuple(reader.vlans(sorted(vlans.device_vlans(inp)))),
         location_path=devices.location_path(device_file, reader),
+        domains=domains,
     )
     return replace(resolved, neighbours=cables.resolve(resolved, reader))
