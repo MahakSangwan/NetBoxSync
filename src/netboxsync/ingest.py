@@ -11,14 +11,14 @@ through the NetBox API with the write token itself (D1, D33).
 """
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
-from netboxsync import addresses, devices, interfaces, macs, vlans
+from netboxsync import addresses, cables, devices, interfaces, macs, vlans
 from netboxsync.config import DeviceFile
 from netboxsync.inputs import FEXType, IngestInput, InterfaceView
 from netboxsync.netbox import CheckReport, NetBoxReader
-from netboxsync.netbox_write import AddressWriter
+from netboxsync.netbox_write import SliceWriter
 from netboxsync.snapshot import GetterStatus, Snapshot
 
 
@@ -33,7 +33,7 @@ class Slice:
     #: For a slice written through the NetBox API, not Diode: writes (no
     #: writer: a dry run, nothing written) and returns what it wrote.
     write: (
-        Callable[[IngestInput, NetBoxReader, Callable[[], AddressWriter] | None], list[str]] | None
+        Callable[[IngestInput, NetBoxReader, Callable[[], SliceWriter] | None], list[str]] | None
     ) = None
 
 
@@ -95,6 +95,10 @@ def _verify_primary(inp: IngestInput, reader: NetBoxReader, timeout: float) -> l
     return addresses.verify_primary(inp, reader, timeout=timeout)
 
 
+def _verify_cables(inp: IngestInput, reader: NetBoxReader, timeout: float) -> list[str]:
+    return cables.verify(inp, reader, timeout=timeout)
+
+
 def _checked_with_addresses(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
     """The primary IP is checked with the addresses (it needs the same list)."""
 
@@ -121,6 +125,15 @@ SLICES: list[Slice] = [
     ),
     Slice("IP addresses", addresses.build, addresses.check, _verify_addresses),
     Slice("primary IP", addresses.build_primary, _checked_with_addresses, _verify_primary),
+    # Diode can't delete: a cable CDP/LLDP contradicts goes first, through the API (D41).
+    Slice(
+        "stale cables",
+        cables.nothing,
+        cables.checked_with_cables,
+        cables.verify_removed,
+        write=cables.remove_stale,
+    ),
+    Slice("cables", cables.build, cables.check, _verify_cables),
 ]
 
 
@@ -170,7 +183,7 @@ def resolve(
         records={i.name: i for i in present},
         fexes=tuple(fexes),
     )
-    return IngestInput(
+    resolved = IngestInput(
         device_file,
         snapshot,
         device_type,
@@ -179,3 +192,4 @@ def resolve(
         vlans=tuple(reader.vlans(sorted(vlans.device_vlans(inp)))),
         location_path=devices.location_path(device_file, reader),
     )
+    return replace(resolved, neighbours=cables.resolve(resolved, reader))

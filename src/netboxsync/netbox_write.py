@@ -3,8 +3,9 @@
 - Device types (D29): Diode's DeviceType has no component templates.
 - Shared addresses (D33): Diode keeps one IP address per host address and
   VRF, so a second device's copy would move the first device's.
+- Cables that CDP/LLDP contradict (D41): Diode can't delete.
 
-Both use NETBOX_WRITE_TOKEN. Everything else goes through Diode.
+All use NETBOX_WRITE_TOKEN. Everything else goes through Diode.
 """
 
 from collections.abc import Callable
@@ -51,6 +52,16 @@ class AddressWriter(Protocol):
     def create_ip_address(self, fields: dict[str, Any]) -> int: ...
 
     def update_ip_address(self, address_id: int, fields: dict[str, Any]) -> None: ...
+
+
+class CableWriter(Protocol):
+    def delete_cable(self, cable_id: int) -> None:
+        """Delete a cable; one already gone is fine."""
+        ...
+
+
+class SliceWriter(AddressWriter, CableWriter, Protocol):
+    """What the slices that write through the NetBox API need."""
 
 
 class PynetboxWriter:
@@ -111,6 +122,14 @@ class PynetboxWriter:
             f"updating IP address #{address_id}",
             lambda: self._api.ipam.ip_addresses.update([{"id": address_id, **fields}]),
         )
+
+    def delete_cable(self, cable_id: int) -> None:
+        def delete() -> None:
+            record = self._api.dcim.cables.get(cable_id)
+            if record is not None:
+                record.delete()
+
+        self._call(f"deleting cable #{cable_id}", delete)
 
     @staticmethod
     def _call[T](what: str, call: Callable[[], T]) -> T:

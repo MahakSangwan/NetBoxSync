@@ -81,11 +81,13 @@ class FakeNetBox:
         site_id: int | None = None,
         rack_id: int | None = None,
         chassis_serial: str | None = None,
+        name_prefix: str | None = None,
     ) -> list[DeviceRecord]:
         return [
             d
             for d in self.device_list
             if (name is None or d.name.lower() == name.lower())
+            and (name_prefix is None or d.name.lower().startswith(name_prefix.lower()))
             and (site_id is None or d.site_id == site_id)
             and (rack_id is None or d.rack_id == rack_id)
             and (chassis_serial is None or d.chassis_serial == chassis_serial)

@@ -114,6 +114,11 @@ class InterfaceRecord:
     tagged_vlans: tuple[int, ...] = ()
     #: The `port_mode` custom field (D40).
     port_mode: str | None = None
+    #: Its cable, and the (device, interface) at the cable's other end, or
+    #: at the end of the path through any patch panels (D41).
+    cable_id: int | None = None
+    link_peer: tuple[str, str] | None = None
+    connected: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -192,8 +197,9 @@ class NetBoxReader(Protocol):
         site_id: int | None = None,
         rack_id: int | None = None,
         chassis_serial: str | None = None,
+        name_prefix: str | None = None,
     ) -> list[DeviceRecord]:
-        """Devices matching every filter given; `name` ignores case."""
+        """Devices matching every filter given; `name` and `name_prefix` ignore case."""
         ...
 
     def device_types(
@@ -295,11 +301,13 @@ class PynetboxReader:
         site_id: int | None = None,
         rack_id: int | None = None,
         chassis_serial: str | None = None,
+        name_prefix: str | None = None,
     ) -> list[DeviceRecord]:
         filters: dict[str, Any] = {
             key: value
             for key, value in {
                 "name__ie": name,
+                "name__isw": name_prefix,
                 "site_id": site_id,
                 "rack_id": rack_id,
                 f"cf_{CHASSIS_SERIAL_FIELD}": chassis_serial,
@@ -513,7 +521,23 @@ def _interface(data: dict[str, Any]) -> InterfaceRecord:
         untagged_vlan=_nested(data.get("untagged_vlan"), "vid"),
         tagged_vlans=tuple(sorted(v["vid"] for v in data.get("tagged_vlans") or [])),
         port_mode=(data.get("custom_fields") or {}).get(PORT_MODE_FIELD) or None,
+        cable_id=_nested(data.get("cable"), "id"),
+        link_peer=_far_interface(data.get("link_peers_type"), data.get("link_peers")),
+        connected=_far_interface(
+            data.get("connected_endpoints_type"), data.get("connected_endpoints")
+        ),
     )
+
+
+def _far_interface(kind: Any, ends: Any) -> tuple[str, str] | None:
+    """(device, interface) when the far end is exactly one device interface."""
+    if kind != "dcim.interface" or not isinstance(ends, list) or len(ends) != 1:
+        return None
+    end = ends[0]
+    device = _nested(end.get("device")) if isinstance(end, dict) else None
+    if not device or not end.get("name"):
+        return None
+    return (device, end["name"])
 
 
 def _device_type(data: dict[str, Any]) -> DeviceTypeRecord:

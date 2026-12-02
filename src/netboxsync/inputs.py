@@ -6,7 +6,13 @@ from typing import Any
 
 from netboxsync.config import DeviceFile
 from netboxsync.drivers import DRIVERS, Driver
-from netboxsync.netbox import DeviceTypeRecord, InterfaceRecord, Ref, VLANRecord
+from netboxsync.netbox import (
+    DeviceRecord,
+    DeviceTypeRecord,
+    InterfaceRecord,
+    Ref,
+    VLANRecord,
+)
 from netboxsync.snapshot import Snapshot
 
 
@@ -44,6 +50,14 @@ class InterfaceView:
 
 
 @dataclass(frozen=True)
+class FarDevice:
+    """A NetBox device a neighbour may be, with its interfaces (D41)."""
+
+    record: DeviceRecord
+    interfaces: Mapping[str, InterfaceRecord] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class IngestInput:
     device_file: DeviceFile
     snapshot: Snapshot
@@ -62,6 +76,9 @@ class IngestInput:
     #: The device file's location as NetBox has it, then its parent locations
     #: up to the top; empty when it's new or NetBox wasn't read.
     location_path: tuple[Ref, ...] = ()
+    #: NetBox devices by neighbour name (domain and brackets removed, lower
+    #: case); None when NetBox wasn't read (D41).
+    neighbours: Mapping[str, tuple[FarDevice, ...]] | None = None
 
     @property
     def driver(self) -> Driver:
