@@ -22,7 +22,9 @@ what was sent, since Diode only queues requests.
 """
 
 import logging
+import re
 import time
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -40,7 +42,7 @@ from netboxlabs.diode.sdk.ingester import (
     Site,
 )
 
-from netboxsync.config import Creatable
+from netboxsync.config import Creatable, DeviceFile
 from netboxsync.diode import TAG
 from netboxsync.inputs import IngestInput
 from netboxsync.netbox import (
@@ -49,6 +51,7 @@ from netboxsync.netbox import (
     DeviceRecord,
     DeviceTypeRecord,
     NetBoxReader,
+    Ref,
 )
 
 log = logging.getLogger(__name__)
@@ -56,6 +59,8 @@ log = logging.getLogger(__name__)
 #: NetBox's defaults for a device type that doesn't say.
 DEFAULT_U_HEIGHT = 1.0
 DEFAULT_FULL_DEPTH = True
+#: Guards the walk up a location's parents against a loop.
+MAX_LOCATION_DEPTH = 20
 
 
 def platform_family(inp: IngestInput) -> str:
@@ -68,10 +73,58 @@ def platform_name(inp: IngestInput) -> str:
     return f"{platform_family(inp)} {inp.facts.os_version}"
 
 
+def slugify(name: str) -> str:
+    """The slug NetBox and Diode make from a name (Django's slugify)."""
+    text = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii")
+    text = re.sub(r"[^\w\s-]", "", text.lower())
+    return re.sub(r"[-\s]+", "-", text).strip("-_")
+
+
+def location_path(df: DeviceFile, reader: NetBoxReader) -> tuple[Ref, ...]:
+    """The device file's location in NetBox, then its parents up to the top."""
+    if not df.location:
+        return ()
+    sites = reader.find(Creatable.SITE, df.site)
+    if len(sites) != 1:
+        return ()
+    found = reader.find(Creatable.LOCATION, df.location, site_id=sites[0].id)
+    if len(found) != 1:
+        return ()
+    path = [found[0]]
+    while path[-1].parent_id is not None and len(path) <= MAX_LOCATION_DEPTH:
+        parent = reader.get(Creatable.LOCATION, path[-1].parent_id)
+        if parent is None:
+            break
+        path.append(parent)
+    return tuple(path)
+
+
+def _location(inp: IngestInput) -> Location | None:
+    """The location, always with a slug.
+
+    Diode matches a location without a slug by the slug it makes from the
+    name, in any site: a new "Hall-A" in one site would take over another
+    site's "Hall-A" and move it (plugin 1.18.1, AutoSlugMatcher). With a slug
+    it matches by name or slug within the site, as NetBox's constraints do.
+    An existing location is sent as NetBox has it, parents included, so it
+    isn't changed; a new one gets the slug made from its name.
+    """
+    df = inp.device_file
+    if not df.location:
+        return None
+    site = Site(name=df.site)
+    if not inp.location_path:
+        return Location(name=df.location, slug=slugify(df.location) or None, site=site)
+    location = None
+    for ref in reversed(inp.location_path):
+        location = Location(name=ref.name, slug=ref.slug, site=site, parent=location)
+    return location
+
+
 def build(inp: IngestInput) -> list[Any]:
     df, facts = inp.device_file, inp.facts
     manufacturer = Manufacturer(name=facts.vendor)
-    location = Location(name=df.location, site=Site(name=df.site)) if df.location else None
+    location = _location(inp)
     device = Device(
         name=facts.hostname,
         serial=facts.serial_number,

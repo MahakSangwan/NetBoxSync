@@ -45,6 +45,9 @@ class Ref:
     site_id: int | None = None
     location_id: int | None = None
     region_id: int | None = None
+    slug: str | None = None
+    #: A nested location's parent location.
+    parent_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -167,6 +170,10 @@ class NetBoxReader(Protocol):
         """Objects of `kind` named `name` (in site `site_id`, if given)."""
         ...
 
+    def get(self, kind: Creatable, object_id: int) -> Ref | None:
+        """The object of `kind` with this ID, if there is one."""
+        ...
+
     def status(self) -> dict[str, Any]:
         """NetBox's /api/status/ document."""
         ...
@@ -260,6 +267,13 @@ class PynetboxReader:
         except pynetbox.RequestError as exc:
             raise NetBoxError(f"NetBox lookup of {kind.value} {name!r} failed: {exc}") from exc
         return [_ref(r.serialize()) for r in records]
+
+    def get(self, kind: Creatable, object_id: int) -> Ref | None:
+        try:
+            record = self._endpoints[kind]().get(object_id)
+        except pynetbox.RequestError as exc:
+            raise NetBoxError(f"NetBox lookup of {kind.value} #{object_id} failed: {exc}") from exc
+        return _ref(record.serialize()) if record is not None else None
 
     def status(self) -> dict[str, Any]:
         try:
@@ -420,6 +434,8 @@ def _ref(data: dict[str, Any]) -> Ref:
         site_id=data.get("site"),
         location_id=data.get("location"),
         region_id=data.get("region"),
+        slug=data.get("slug"),
+        parent_id=data.get("parent"),
     )
 
 

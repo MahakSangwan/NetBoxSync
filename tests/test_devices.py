@@ -7,8 +7,9 @@ import pytest
 from netsdk.cisco.ios import IOSFacts
 
 from netboxsync import devices
+from netboxsync.config import Creatable
 from netboxsync.inputs import IngestInput
-from netboxsync.netbox import CheckReport, DeviceRecord, DeviceTypeRecord
+from netboxsync.netbox import CheckReport, DeviceRecord, DeviceTypeRecord, Ref
 from netboxsync.snapshot import GetterResult, GetterStatus, Snapshot, dump_result
 from tests.conftest import device_file
 from tests.test_netbox_check import NETBOX, NEXUS, FakeNetBox
@@ -84,6 +85,58 @@ def test_device_entity() -> None:
     assert d.platform.name == "Cisco NX-OS 9.3(9)"
     assert d.platform.manufacturer.name == "Cisco"
     assert d.platform.parent.name == "Cisco NX-OS"
+
+
+def test_a_new_location_is_sent_with_its_slug() -> None:
+    # Without one, Diode matches by the slug alone, in any site, and would
+    # move another site's "Hall-A" here.
+    [entity] = devices.build(make_input(location="Hall A (Row 2)", rack="R1"))
+    d = entity.device
+    assert (d.location.name, d.location.slug, d.location.site.name) == (
+        "Hall A (Row 2)",
+        "hall-a-row-2",
+        "NYC-DC01",
+    )
+    assert not d.location.HasField("parent")
+    assert d.rack.location.slug == "hall-a-row-2"
+
+
+def test_an_existing_location_is_sent_as_netbox_has_it() -> None:
+    path = (
+        Ref(22, "Room-1", site_id=10, slug="nyc-room-1", parent_id=20),
+        Ref(20, "Hall-A", site_id=10, slug="hall-a"),
+    )
+    inp = replace(make_input(location="Room-1"), location_path=path)
+    [entity] = devices.build(inp)
+    loc = entity.device.location
+    assert (loc.name, loc.slug) == ("Room-1", "nyc-room-1")
+    assert (loc.parent.name, loc.parent.slug, loc.parent.site.name) == (
+        "Hall-A",
+        "hall-a",
+        "NYC-DC01",
+    )
+    assert not loc.parent.HasField("parent")
+
+
+def test_location_path_walks_up_the_parents() -> None:
+    objects = dict(NETBOX.objects)
+    objects[Creatable.LOCATION] = [
+        Ref(20, "Hall-A", site_id=10, slug="hall-a"),
+        Ref(22, "Room-1", site_id=10, slug="room-1", parent_id=20),
+        Ref(23, "Hall-A", site_id=11, slug="hall-a"),
+    ]
+    reader = FakeNetBox(objects)
+    path = devices.location_path(device_file(location="Room-1"), reader)
+    assert [r.id for r in path] == [22, 20]
+    # Only the device's own site counts.
+    assert devices.location_path(device_file(location="Hall-A"), reader)[0].id == 20
+    assert devices.location_path(device_file(location="Hall-Z"), reader) == ()
+    assert devices.location_path(device_file(), reader) == ()
+
+
+def test_slugify_matches_django() -> None:
+    assert devices.slugify("Hall-A") == "hall-a"
+    assert devices.slugify("  Café / Floor_2 ") == "cafe-floor_2"
 
 
 def test_unset_placement_and_type_details_are_not_sent() -> None:

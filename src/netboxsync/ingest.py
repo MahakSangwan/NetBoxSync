@@ -177,4 +177,5 @@ def resolve(
         view,
         shared_addresses=addresses.find_shared(inp, reader),
         vlans=tuple(reader.vlans(sorted(vlans.device_vlans(inp)))),
+        location_path=devices.location_path(device_file, reader),
     )

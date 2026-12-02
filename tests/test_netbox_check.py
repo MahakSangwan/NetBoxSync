@@ -65,6 +65,9 @@ class FakeNetBox:
             if same(r.name) and (site_id is None or r.site_id == site_id)
         ]
 
+    def get(self, kind: Creatable, object_id: int) -> Ref | None:
+        return next((r for r in self.objects.get(kind, []) if r.id == object_id), None)
+
     def status(self) -> dict[str, Any]:
         return {}
 

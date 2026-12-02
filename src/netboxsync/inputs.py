@@ -6,7 +6,7 @@ from typing import Any
 
 from netboxsync.config import DeviceFile
 from netboxsync.drivers import DRIVERS, Driver
-from netboxsync.netbox import DeviceTypeRecord, InterfaceRecord, VLANRecord
+from netboxsync.netbox import DeviceTypeRecord, InterfaceRecord, Ref, VLANRecord
 from netboxsync.snapshot import Snapshot
 
 
@@ -59,6 +59,9 @@ class IngestInput:
     #: Every VLAN NetBox has with one of the device's VIDs (global or not);
     #: None when NetBox wasn't read.
     vlans: tuple[VLANRecord, ...] | None = None
+    #: The device file's location as NetBox has it, then its parent locations
+    #: up to the top; empty when it's new or NetBox wasn't read.
+    location_path: tuple[Ref, ...] = ()
 
     @property
     def driver(self) -> Driver:
