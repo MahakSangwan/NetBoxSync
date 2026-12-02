@@ -48,6 +48,9 @@ class Ref:
     slug: str | None = None
     #: A nested location's parent location.
     parent_id: int | None = None
+    #: A rack's height and lowest unit number.
+    u_height: int | None = None
+    starting_unit: int | None = None
 
 
 @dataclass(frozen=True)
@@ -436,6 +439,8 @@ def _ref(data: dict[str, Any]) -> Ref:
         region_id=data.get("region"),
         slug=data.get("slug"),
         parent_id=data.get("parent"),
+        u_height=data.get("u_height"),
+        starting_unit=data.get("starting_unit"),
     )
 
 

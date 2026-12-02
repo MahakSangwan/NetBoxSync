@@ -59,6 +59,9 @@ log = logging.getLogger(__name__)
 #: NetBox's defaults for a device type that doesn't say.
 DEFAULT_U_HEIGHT = 1.0
 DEFAULT_FULL_DEPTH = True
+#: NetBox's defaults for a rack that doesn't say, as a new rack gets (dcim/constants.py).
+DEFAULT_RACK_HEIGHT = 42
+DEFAULT_STARTING_UNIT = 1
 #: Guards the walk up a location's parents against a loop.
 MAX_LOCATION_DEPTH = 20
 
@@ -308,12 +311,13 @@ def _check_rack_space(
     report: CheckReport,
 ) -> None:
     df = inp.device_file
-    if df.rack is None or df.position is None or df.face is None or site is None:
+    if df.rack is None or df.position is None or site is None:
         return
     rack = _existing(reader, Creatable.RACK, df.rack, site.id)
-    if rack is None:
-        return  # a new rack is empty
     ours = _our_size(inp)
+    _check_fits(df.rack, df.position, ours.u_height, rack, report)
+    if rack is None or df.face is None:
+        return  # a new rack is empty
     if ours.u_height == 0:
         return
     our_units = (df.position, df.position + ours.u_height)
@@ -345,6 +349,28 @@ def _check_rack_space(
                 f"rack {df.rack!r} {_units(df.position, ours.u_height, df.face)} overlaps "
                 f"{_describe(other)} at {_units(other.position, theirs.u_height, other.face)}"
             )
+
+
+def _check_fits(
+    name: str, position: float, u_height: float, rack: Ref | None, report: CheckReport
+) -> None:
+    """The device must fit inside the rack's units, or NetBox refuses it.
+
+    Diode doesn't check: the device would never appear and the read-back would
+    time out. A new rack gets NetBox's defaults.
+    """
+    height = rack.u_height if rack is not None and rack.u_height else DEFAULT_RACK_HEIGHT
+    start = rack.starting_unit if rack is not None and rack.starting_unit else DEFAULT_STARTING_UNIT
+    top = start + height  # the first unit above the rack
+    if start <= position and position + max(u_height, 0.5) <= top:
+        return
+    size = f"a {u_height:g}U device" if u_height else "a device"
+    highest = top - max(u_height, 1)
+    which = f"rack {name!r}" if rack is not None else f"new rack {name!r} (NetBox's default)"
+    report.errors.append(
+        f"position U{position:g} is outside {which}: it has {height}U, U{start}-U{top - 1}, "
+        f"so {size} can go at U{start}-U{highest:g}"
+    )
 
 
 def _units(position: float, u_height: float, face: str | None) -> str:

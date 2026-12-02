@@ -374,11 +374,53 @@ def test_the_device_itself_is_not_in_the_way() -> None:
     assert rack_check(30, [in_rack(30, id=100, chassis_serial=SERIAL, name=HOSTNAME)]).ok
 
 
-def test_new_rack_is_not_checked() -> None:
+def test_new_rack_is_not_checked_for_space() -> None:
     report = run_check(
         make_input(rack="C-01", position=1, face="front", create=["rack"]), netbox([in_rack(1)])
     )
     assert report.ok
+
+
+def short_rack(**rack: Any) -> FakeNetBox:
+    objects = dict(NETBOX.objects)
+    objects[Creatable.RACK] = [Ref(30, "A-12", site_id=10, location_id=20, **rack)]
+    return FakeNetBox(objects, device_types=TYPES)
+
+
+def test_the_device_must_fit_in_the_rack() -> None:
+    reader = short_rack(u_height=24, starting_unit=1)
+    assert run_check(make_input(position=24, **RACK), reader).ok
+    report = run_check(make_input(position=25, **RACK), reader)
+    assert report.errors == [
+        "position U25 is outside rack 'A-12': it has 24U, U1-U24, so a 1U device can go at U1-U24"
+    ]
+
+
+def test_a_tall_device_must_fit_below_the_top() -> None:
+    big = replace(NEXUS, u_height=4.0)
+    reader = short_rack(u_height=24, starting_unit=1)
+    assert run_check(make_input(big, position=21, **RACK), reader).ok  # U21-24
+    report = run_check(make_input(big, position=22, **RACK), reader)
+    assert "so a 4U device can go at U1-U21" in report.errors[0]
+
+
+def test_the_rack_starting_unit_counts() -> None:
+    reader = short_rack(u_height=10, starting_unit=5)  # U5-U14
+    assert run_check(make_input(position=14, **RACK), reader).ok
+    assert not run_check(make_input(position=4, **RACK), reader).ok
+    assert not run_check(make_input(position=15, **RACK), reader).ok
+
+
+def test_a_rack_that_doesnt_say_and_a_new_rack_have_42_units() -> None:
+    # NETBOX's A-12 has no height recorded: NetBox's default.
+    assert rack_check(42, []).ok
+    assert "it has 42U, U1-U42" in rack_check(43, []).errors[0]
+    new = make_input(rack="C-01", position=43, face="front", create=["rack"])
+    report = run_check(new, netbox())
+    assert report.errors == [
+        "position U43 is outside new rack 'C-01' (NetBox's default): it has 42U, U1-U42, "
+        "so a 1U device can go at U1-U42"
+    ]
 
 
 # -- verifying ---------------------------------------------------------------
