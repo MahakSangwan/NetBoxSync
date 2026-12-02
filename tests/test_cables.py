@@ -68,6 +68,9 @@ def test_brackets_are_dropped_from_names() -> None:
     assert cables.clean_name("SW2(FDO1234ABCD)") == "SW2"
     assert cables.clean_name("(FDO1234ABCD)") == ""
     assert cables.clean_name(None) == ""
+    # NX-OS prints "null" for a neighbour without a system name.
+    assert cables.clean_name("null") == ""
+    assert cables.clean_name("NULL") == ""
 
 
 def names(name: str, *netbox_names: str) -> list[str]:

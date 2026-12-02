@@ -89,9 +89,17 @@ _ABBREVIATIONS = {
 _ABBREVIATED = re.compile(r"^([A-Za-z]+)(\d.*)$")
 
 
+#: What devices print for a name they don't have: NX-OS JSON says "null".
+_NO_NAME = {"null", "none"}
+
+
 def clean_name(name: str | None) -> str:
-    """A neighbour's name without anything in brackets (an NX-OS serial)."""
-    return re.sub(r"\(.*?\)", "", name or "").strip()
+    """A neighbour's name without anything in brackets (an NX-OS serial).
+
+    Empty when there's no name: also NX-OS's literal "null".
+    """
+    cleaned = re.sub(r"\(.*?\)", "", name or "").strip()
+    return "" if cleaned.lower() in _NO_NAME else cleaned
 
 
 def _dotted_prefixes(name: str) -> list[str]:
