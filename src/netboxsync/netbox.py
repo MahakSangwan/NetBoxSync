@@ -312,7 +312,8 @@ class PynetboxReader:
                 "rack_id": rack_id,
                 f"cf_{CHASSIS_SERIAL_FIELD}": chassis_serial,
             }.items()
-            if value is not None
+            # An empty value would make NetBox fail (500), or match everything.
+            if value is not None and value != ""
         }
         if not filters:
             raise ValueError("devices() needs at least one filter")

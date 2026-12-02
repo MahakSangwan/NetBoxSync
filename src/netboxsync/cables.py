@@ -3,9 +3,10 @@
 Each local port the interfaces slice sends, with a neighbour, gets a cable
 to that neighbour's port, if NetBox has the neighbour. CDP and LLDP for one
 port are merged, CDP winning; neighbours that disagree give no cable. A
-neighbour's name is compared without its domain or anything in brackets,
-ignoring case, against every NetBox device; its port against that device's
-interfaces, as reported or with a Cisco abbreviation expanded.
+neighbour's name, without anything in brackets, is matched against NetBox's
+device names whole or up to a dot (`match`), ignoring case: a hostname may
+have dots itself, so the domain can't be cut off. Its port is matched against
+that device's interfaces, as reported or with a Cisco abbreviation expanded.
 
 Diode matches a cable by its exact ends, so one NetBox already has (traced
 through patch panels) is left alone. CDP/LLDP wins: a different cable on
@@ -34,7 +35,13 @@ from netboxsync import interfaces
 from netboxsync.addresses import poll
 from netboxsync.diode import TAG
 from netboxsync.inputs import FarDevice, IngestInput
-from netboxsync.netbox import CheckReport, InterfaceRecord, NetBoxError, NetBoxReader
+from netboxsync.netbox import (
+    CheckReport,
+    DeviceRecord,
+    InterfaceRecord,
+    NetBoxError,
+    NetBoxReader,
+)
 from netboxsync.netbox_write import CableWriter
 from netboxsync.snapshot import GetterStatus
 
@@ -57,17 +64,44 @@ _ABBREVIATIONS = {
 _ABBREVIATED = re.compile(r"^([A-Za-z]+)(\d.*)$")
 
 
-def short_name(name: str) -> str:
-    """A neighbour's name to compare: no brackets, no domain, lower case.
+def clean_name(name: str | None) -> str:
+    """A neighbour's name without anything in brackets (an NX-OS serial)."""
+    return re.sub(r"\(.*?\)", "", name or "").strip()
 
-    "SW2(FDO1234)" and "sw2.example.net" are both "sw2"; an address is kept whole.
-    """
-    name = re.sub(r"\(.*?\)", "", name).strip()
+
+def _dotted_prefixes(name: str) -> list[str]:
+    """ "SW-1.1-NEW.company.com" -> SW-1, SW-1.1-NEW, SW-1.1-NEW.company, and itself."""
     try:
         ipaddress.ip_address(name)
-        return name.lower()
+        return [name]
     except ValueError:
-        return name.split(".", 1)[0].lower()
+        pass
+    parts = name.split(".")
+    return [".".join(parts[: i + 1]) for i in range(len(parts))]
+
+
+def match(name: str, devices: list[DeviceRecord]) -> list[DeviceRecord]:
+    """The NetBox devices a neighbour's (clean) name may be (D41).
+
+    The domain can't be told from a dotted hostname ("SW-1.1-NEW.company.com"),
+    so names are compared whole: the same name; else NetBox names that start
+    with the neighbour's and a dot (NetBox has the FQDN, the neighbour said
+    less); else the longest NetBox name that, with a dot, starts the
+    neighbour's (the neighbour sent its FQDN).
+    """
+    key = name.lower()
+    exact = [d for d in devices if d.name.lower() == key]
+    if exact:
+        return exact
+    # NetBox has the whole of the neighbour's name, and more: a domain.
+    longer = [d for d in devices if d.name.lower().startswith(key + ".")]
+    if longer:
+        return longer
+    shorter = [d for d in devices if key.startswith(d.name.lower() + ".")]
+    if not shorter:
+        return []
+    longest = max(len(d.name) for d in shorter)
+    return [d for d in shorter if len(d.name) == longest]
 
 
 def expand(port: str) -> str:
@@ -103,10 +137,16 @@ def neighbours(inp: IngestInput) -> tuple[list[Neighbour], list[str], list[str]]
         return [], [], []
     sent = {p.name for p in interfaces.plan(inp)}
     seen: dict[str, list[Any]] = defaultdict(list)
+    found: list[Neighbour] = []
+    disagree: list[str] = []
+    portless: list[str] = []
     for n in inp.snapshot.get("neighbors"):
-        if n.local_interface in sent and n.remote_name:
+        if n.local_interface not in sent:
+            continue
+        if clean_name(n.remote_name):
             seen[n.local_interface].append(n)
-    found, disagree, portless = [], [], []
+        else:
+            portless.append(f"{n.local_interface} (no name: {n.remote_name!r})")
     for local, records in sorted(seen.items()):
         cdp = [r for r in records if r.protocol == "cdp"]
         chosen = cdp or records
@@ -114,14 +154,14 @@ def neighbours(inp: IngestInput) -> tuple[list[Neighbour], list[str], list[str]]
         if not with_port:
             portless.append(f"{local} ({chosen[0].remote_name})")
             continue
-        ends = {(short_name(r.remote_name), r.remote_port) for r in with_port}
+        ends = {(clean_name(r.remote_name).lower(), r.remote_port) for r in with_port}
         if len(ends) > 1:
             listed = ", ".join(f"{n} {p}" for n, p in sorted(ends))
             disagree.append(f"{local}: {listed}")
             continue
         (name, port) = ends.pop()
         found.append(Neighbour(local, name, port, with_port[0].protocol))
-    return found, disagree, portless
+    return found, disagree, sorted(portless)
 
 
 @dataclass(frozen=True)
@@ -244,7 +284,11 @@ def resolve(inp: IngestInput, reader: NetBoxReader) -> dict[str, tuple[FarDevice
     """NetBox's devices for each neighbour name, with their interfaces."""
     result: dict[str, tuple[FarDevice, ...]] = {}
     for name in sorted(far_names(inp)):
-        records = [d for d in reader.devices(name_prefix=name) if short_name(d.name) == name]
+        seen: dict[int, DeviceRecord] = {}
+        for prefix in _dotted_prefixes(name):
+            seen.update((d.id, d) for d in reader.devices(name=prefix))
+        seen.update((d.id, d) for d in reader.devices(name_prefix=name + "."))
+        records = match(name, list(seen.values()))
         result[name] = tuple(
             FarDevice(d, {i.name: i for i in reader.interfaces(d.id)}) for d in records
         )
@@ -296,7 +340,7 @@ def check(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
         )
     if p.portless:
         report.warnings.append(
-            f"{len(p.portless)} neighbour(s) didn't say their port, so no cable: "
+            f"{len(p.portless)} neighbour(s) didn't say their name or port, so no cable: "
             + _listed(p.portless)
         )
 

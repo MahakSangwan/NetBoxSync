@@ -63,10 +63,31 @@ def run_check(inp: IngestInput, r: FakeNetBox) -> CheckReport:
 # -- names -----------------------------------------------------------------------
 
 
-def test_names_lose_their_domain_and_brackets() -> None:
-    assert cables.short_name("SW2(FDO1234ABCD)") == "sw2"
-    assert cables.short_name("sw2.corp.example.net") == "sw2"
-    assert cables.short_name("10.1.2.3") == "10.1.2.3"
+def test_brackets_are_dropped_from_names() -> None:
+    assert cables.clean_name("SW2(FDO1234ABCD)") == "SW2"
+    assert cables.clean_name("(FDO1234ABCD)") == ""
+    assert cables.clean_name(None) == ""
+
+
+def names(name: str, *netbox_names: str) -> list[str]:
+    found = [far(n, x) for n, x in enumerate(netbox_names, start=500)]
+    return [d.name for d in cables.match(name, found)]
+
+
+def test_a_dot_in_a_hostname_isnt_a_domain() -> None:
+    # The bug: "SW-1.1-NEW.company.com" was cut to "SW-1".
+    assert names("sw-1.1-new.company.com", "SW-1", "SW-1.1-NEW") == ["SW-1.1-NEW"]
+    assert names("sw-1.company.com", "SW-1", "SW-1.1-NEW") == ["SW-1"]
+    assert names("sw-1.1-new", "SW-1", "SW-1.1-NEW.company.com") == ["SW-1.1-NEW.company.com"]
+
+
+def test_the_same_name_wins() -> None:
+    assert names("sw-1.1-new", "SW-1.1-NEW", "SW-1.1-NEW.company.com") == ["SW-1.1-NEW"]
+
+
+def test_a_name_netbox_has_with_two_domains_is_ambiguous() -> None:
+    assert len(names("sw2", "sw2.a.example.net", "sw2.b.example.net")) == 2
+    assert names("sw2", "sw20.example.net") == []
 
 
 def test_abbreviated_ports_are_expanded() -> None:
@@ -179,7 +200,7 @@ def test_what_gets_no_cable_is_reported() -> None:
         "1 neighbour(s) aren't in NetBox, so no cable yet (placeholders come with D41 "
         "slice b): oob-sw (mgmt0)",
         "1 neighbour port(s) aren't in NetBox, so no cable: Ethernet1/2: sw3 has no 'Gi0/9'",
-        "1 neighbour(s) didn't say their port, so no cable: Vlan10 (phone)",
+        "1 neighbour(s) didn't say their name or port, so no cable: Vlan10 (phone)",
     ]
 
 
@@ -200,6 +221,35 @@ def test_without_neighbours_the_slices_are_skipped() -> None:
     assert run_check(inp, r).warnings == [
         "neighbours weren't collected (missing); the cable slices are skipped"
     ]
+
+
+def test_a_neighbour_without_a_name_isnt_looked_up() -> None:
+    # Its name was only an NX-OS serial; looking up "" failed in NetBox (500).
+    class Strict(FakeNetBox):
+        def devices(self, **kw: Any) -> list[DeviceRecord]:
+            assert all(v != "" for v in kw.values()), kw
+            return super().devices(**kw)
+
+    base = reader()
+    r = Strict(base.objects, devices=base.device_list, interfaces=base.interface_list)
+    inp = resolved(snap(nb("Ethernet1/1", "(FDO1234)", "Eth1/49")), r)
+    assert cables.plan(inp).portless == ["Ethernet1/1 (no name: '(FDO1234)')"]
+
+
+def test_reader_drops_empty_filters() -> None:
+    from types import SimpleNamespace
+
+    from netboxsync.netbox import PynetboxReader
+
+    calls: list[dict[str, Any]] = []
+
+    def filter_(**kw: Any) -> list[Any]:
+        calls.append(kw)
+        return []
+
+    api = SimpleNamespace(dcim=SimpleNamespace(devices=SimpleNamespace(filter=filter_)))
+    PynetboxReader(api).devices(name="", name_prefix="sw2.")
+    assert calls == [{"name__isw": "sw2."}]
 
 
 def test_only_ports_the_interfaces_slice_sends_count() -> None:
