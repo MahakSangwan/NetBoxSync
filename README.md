@@ -45,10 +45,14 @@ the library lacks or gets wrong, write a file in the library's format into
 `./device-types` (used by default when it exists) or another directory passed
 as `--local-types`; it wins over the library.
 
-NetBox needs one custom field, created by hand once (D18): **Customization >
-Custom Fields**, name `chassis_serial`, object type Device, type Text,
-Unique. Diode uses it to find a device again after its hostname changes;
-`check` fails without it.
+NetBox needs two custom fields, created by hand once in **Customization >
+Custom Fields**; `check` fails without them:
+
+- `chassis_serial`, object type Device, type Text, Unique (D18). Diode uses it
+  to find a device again after its hostname changes.
+- `port_mode`, object type DCIM > Interface, type Text (D40). Each interface's
+  mode as the device reports it (`access`, `trunk`, `fex-fabric`, `routed`,
+  ...), which NetBox's 802.1Q mode can't hold for routed or fabric ports.
 
 ## Usage
 

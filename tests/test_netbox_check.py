@@ -6,6 +6,7 @@ import pytest
 from netboxsync.config import Creatable
 from netboxsync.netbox import (
     CHASSIS_SERIAL_FIELD,
+    PORT_MODE_FIELD,
     CheckReport,
     CustomFieldRecord,
     DeviceRecord,
@@ -41,7 +42,9 @@ class FakeNetBox:
         self.objects = objects
         self.device_list = devices or []
         self.type_list = device_types if device_types is not None else [NEXUS]
-        self.custom_fields = custom_fields if custom_fields is not None else [CHASSIS_SERIAL]
+        self.custom_fields = (
+            custom_fields if custom_fields is not None else [CHASSIS_SERIAL, PORT_MODE]
+        )
         #: device type id -> interface templates (name -> type)
         self.templates = templates or {}
         #: device id -> interfaces
@@ -140,6 +143,9 @@ NEXUS = DeviceTypeRecord(
 
 CHASSIS_SERIAL = CustomFieldRecord(
     name=CHASSIS_SERIAL_FIELD, object_types=frozenset({"dcim.device"}), type="text", unique=True
+)
+PORT_MODE = CustomFieldRecord(
+    name=PORT_MODE_FIELD, object_types=frozenset({"dcim.interface"}), type="text", unique=False
 )
 
 

@@ -28,6 +28,8 @@ NETBOX_CA_FILE_ENV = "NETBOX_CA_FILE"
 #: Unique custom field on devices holding the chassis serial: how Diode finds
 #: a device again after its hostname changes (D18). Created in NetBox by hand.
 CHASSIS_SERIAL_FIELD = "chassis_serial"
+#: The interface's mode as the device reports it (D40).
+PORT_MODE_FIELD = "port_mode"
 #: Host addresses looked up per request.
 ADDRESS_BATCH = 50
 
@@ -110,6 +112,8 @@ class InterfaceRecord:
     mode: str | None = None
     untagged_vlan: int | None = None
     tagged_vlans: tuple[int, ...] = ()
+    #: The `port_mode` custom field (D40).
+    port_mode: str | None = None
 
 
 @dataclass(frozen=True)
@@ -508,6 +512,7 @@ def _interface(data: dict[str, Any]) -> InterfaceRecord:
         mode=_value(data.get("mode")) or None,
         untagged_vlan=_nested(data.get("untagged_vlan"), "vid"),
         tagged_vlans=tuple(sorted(v["vid"] for v in data.get("tagged_vlans") or [])),
+        port_mode=(data.get("custom_fields") or {}).get(PORT_MODE_FIELD) or None,
     )
 
 

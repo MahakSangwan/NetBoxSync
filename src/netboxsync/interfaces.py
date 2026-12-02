@@ -18,8 +18,14 @@ its port-channel as `lag`, bundled or not (whether a member is bundled right
 now is operational, D25). A member that left its port-channel has `lag`
 cleared. Only NX-OS reports port-channels; on IOS membership isn't touched.
 
+The `port_mode` custom field gets the mode the device reports (D40): a
+switchport's operational mode as printed ("access", "trunk", "fex-fabric",
+...; IOS's "static access" as "access"), and "routed" for every interface
+that isn't a switchport. NetBox's 802.1Q mode can't say routed or fex-fabric.
+A switchport that is down reports no mode, and keeps the one NetBox has.
+
 Not sent: speed and duplex (negotiated, operational: D25), MAC addresses,
-VRFs and IPs (slice 4), switchport mode and VLANs (slice 5). Descriptions
+VRFs and IPs (slice 4), 802.1Q mode and VLANs (slice 5). Descriptions
 follow the device, an empty one included (D27).
 """
 
@@ -32,11 +38,11 @@ from dataclasses import dataclass
 from typing import Any
 
 from netboxlabs.diode.sdk.diode.v1 import ingester_pb2 as pb
-from netboxlabs.diode.sdk.ingester import Device, Entity, Interface, Site
+from netboxlabs.diode.sdk.ingester import CustomFieldValue, Device, Entity, Interface, Site
 
 from netboxsync.diode import TAG
 from netboxsync.inputs import IngestInput
-from netboxsync.netbox import CheckReport, InterfaceRecord, NetBoxReader
+from netboxsync.netbox import PORT_MODE_FIELD, CheckReport, InterfaceRecord, NetBoxReader
 from netboxsync.snapshot import GetterStatus
 
 log = logging.getLogger(__name__)
@@ -48,6 +54,11 @@ _LOGICAL = re.compile(r"^(port-channel|vlan|loopback|tunnel|nve|bdi)\d", re.IGNO
 _SKIPPED = re.compile(r"^null\d", re.IGNORECASE)
 #: A FEX port on the parent: Ethernet<fex>/1/<port>; FEX IDs are 100-199.
 _FEX_PORT = re.compile(r"^Ethernet(1\d\d)/(\d+/\d+)$")
+ROUTED = "routed"
+#: Operational modes that mean the device doesn't know the mode right now.
+_NO_MODE = {"", "down"}
+#: The same mode spelled differently by IOS and NX-OS.
+_MODE_NAMES = {"static access": "access"}
 #: How many names a warning lists before counting the rest.
 MAX_NAMES = 10
 
@@ -69,6 +80,8 @@ class Planned:
     lag: str | None = None
     #: In a LAG in NetBox, but no longer on the device: `lag` is cleared.
     clear_lag: bool = False
+    #: For the `port_mode` custom field; None keeps NetBox's (D40).
+    port_mode: str | None = None
 
 
 def fex_template_name(template: str, fex_id: int) -> str | None:
@@ -93,6 +106,31 @@ def lag_members(inp: IngestInput) -> dict[str, str]:
     return {m.interface: pc.name for pc in inp.snapshot.get("port_channels") for m in pc.members}
 
 
+def port_modes(inp: IngestInput) -> dict[str, str] | None:
+    """Interface -> its switchport mode, or None when switchports weren't collected.
+
+    A switchport without a mode right now (down) is left out; an interface
+    the list doesn't have isn't a switchport, so it's routed (D40).
+    """
+    if inp.snapshot.status("switchports") is not GetterStatus.OK:
+        return None
+    modes: dict[str, str] = {}
+    for sp in inp.snapshot.get("switchports"):
+        raw = getattr(sp, "oper_mode", None) or sp.mode or ""
+        mode = _MODE_NAMES.get(raw.strip().lower(), raw.strip().lower())
+        modes[sp.interface] = mode
+    return modes
+
+
+def _port_mode(name: str, modes: dict[str, str] | None) -> str | None:
+    if modes is None:
+        return None
+    if name not in modes:
+        return ROUTED
+    mode = modes[name]
+    return None if mode in _NO_MODE else mode
+
+
 def plan(inp: IngestInput) -> list[Planned]:
     if not collected(inp):
         return []
@@ -102,6 +140,7 @@ def plan(inp: IngestInput) -> list[Planned]:
     reported = [i for i in inp.snapshot.get("interfaces") if not _SKIPPED.match(i.name)]
     members = lag_members(inp)
     in_netbox = view.current_lags if view and lags_collected(inp) else {}
+    modes = port_modes(inp)
 
     def kind(name: str) -> tuple[str | None, str]:
         if "." in name:
@@ -130,6 +169,7 @@ def plan(inp: IngestInput) -> list[Planned]:
                 origin=origin,
                 lag=members.get(iface.name),
                 clear_lag=iface.name in in_netbox and iface.name not in members,
+                port_mode=_port_mode(iface.name, modes),
             )
         )
     return planned
@@ -166,6 +206,9 @@ def build(inp: IngestInput) -> list[Any]:
                 parent=parent(p.parent) if p.parent else None,
                 lag=lag(p),
                 tags=[TAG],
+                custom_fields=(
+                    {PORT_MODE_FIELD: CustomFieldValue(text=p.port_mode)} if p.port_mode else None
+                ),
             )
         )
         for p in planned
@@ -191,6 +234,7 @@ def check(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
     view = inp.interface_view
     if view is None:
         return
+    _check_port_mode_field(reader, report)
     planned = plan(inp)
     type_name = inp.device_type.model if inp.device_type else "its device type"
 
@@ -237,6 +281,23 @@ def check(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
     if kept:
         report.updates.append(f"{kept} interfaces from the device type (enabled, MTU, description)")
     _check_lags(inp, planned, report)
+
+
+def _check_port_mode_field(reader: NetBoxReader, report: CheckReport) -> None:
+    cf = reader.custom_field(PORT_MODE_FIELD)
+    problems = []
+    if cf is None:
+        problems.append("doesn't exist")
+    else:
+        if "dcim.interface" not in cf.object_types:
+            problems.append("isn't on interfaces")
+        if cf.type != "text":
+            problems.append(f"is of type {cf.type!r}, not 'text'")
+    if problems:
+        report.errors.append(
+            f"custom field {PORT_MODE_FIELD!r} {', '.join(problems)}: create it in NetBox "
+            "(Customization > Custom Fields: object type DCIM > Interface, type Text) (D40)"
+        )
 
 
 def _check_lags(inp: IngestInput, planned: list[Planned], report: CheckReport) -> None:
@@ -303,6 +364,8 @@ def _differences(planned: list[Planned], found: list[InterfaceRecord]) -> list[s
             expected["parent"] = p.parent
         if p.lag is not None or p.clear_lag:
             expected["lag"] = p.lag
+        if p.port_mode is not None:
+            expected["port_mode"] = p.port_mode
         for key, want in expected.items():
             if getattr(i, key) != want:
                 problems.append(

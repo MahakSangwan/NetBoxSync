@@ -240,7 +240,7 @@ def check_ports(inp: IngestInput, report: CheckReport) -> None:
         status = inp.snapshot.status("switchports")
         report.warnings.append(
             f"switchports weren't collected ({status.value if status else 'missing'}); the "
-            "switchport slice is skipped"
+            "switchport slice is skipped, and interfaces keep their port_mode (D40)"
         )
         return
     plan = plan_ports(inp)

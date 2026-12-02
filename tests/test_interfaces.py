@@ -1,9 +1,17 @@
 """Slice 2: interfaces (D30)."""
 
 from dataclasses import replace
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
-from netsdk.cisco.nxos import NXOSFEX, NXOSInterface, NXOSPortChannel, NXOSPortChannelMember
+from netsdk.cisco.ios import IOSSwitchport
+from netsdk.cisco.nxos import (
+    NXOSFEX,
+    NXOSInterface,
+    NXOSPortChannel,
+    NXOSPortChannelMember,
+    NXOSSwitchport,
+)
 
 from netboxsync import ingest, interfaces
 from netboxsync.inputs import FEXType, IngestInput
@@ -287,6 +295,7 @@ def applied(inp: IngestInput, **changes: Any) -> FakeNetBox:
             p.description,
             p.parent,
             p.lag,
+            port_mode=p.port_mode,
         )
         for n, p in enumerate(interfaces.plan(inp))
     ]
@@ -392,3 +401,90 @@ def test_verify_reads_lag_back() -> None:
     inp = resolved()
     problems = interfaces.verify(inp, applied(inp, lag=None), timeout=0)
     assert problems == ["interface 'Ethernet1/1' lag is None, expected 'port-channel10'"]
+
+
+# -- port_mode (D40) -----------------------------------------------------------
+
+
+def nx_port(name: str, oper: str | None) -> NXOSSwitchport:
+    mode = oper if oper in ("access", "trunk") else None
+    return NXOSSwitchport(interface=name, mode=mode, oper_mode=oper)
+
+
+def with_switchports(ports: list[Any], driver: str = "cisco-nxos") -> Snapshot:
+    data = dump_result(driver, "switchports", ports)
+    return snapshot(switchports=GetterResult(status=GetterStatus.OK, data=data))
+
+
+NX_PORTS = [
+    nx_port("Ethernet1/1", "trunk"),
+    nx_port("Ethernet1/2", "down"),  # down: no mode right now
+    nx_port("Ethernet105/1/1", "access"),
+    nx_port("Ethernet105/1/2", "fex-fabric"),
+    nx_port("port-channel10", "trunk"),
+]
+
+
+def modes(snap: Snapshot) -> dict[str, str | None]:
+    return {p.name: p.port_mode for p in interfaces.plan(resolved(snap))}
+
+
+def test_port_mode_is_the_reported_mode_and_routed_otherwise() -> None:
+    got = modes(with_switchports(NX_PORTS))
+    assert got["Ethernet1/1"] == "trunk"
+    assert got["Ethernet105/1/1"] == "access"
+    assert got["Ethernet105/1/2"] == "fex-fabric"
+    assert got["port-channel10"] == "trunk"
+    # Not a switchport: routed, whatever kind of interface it is.
+    for name in ("mgmt0", "Ethernet1/49/1", "Ethernet1/1.100", "loopback0", "Vlan10", "nve1"):
+        assert got[name] == "routed", name
+    # Down: NetBox's value is kept.
+    assert got["Ethernet1/2"] is None
+
+
+def test_ios_static_access_is_access() -> None:
+    def ios(name: str, oper: str | None, admin: str) -> IOSSwitchport:
+        mode = {"static access": "access", "trunk": "trunk"}.get(oper or "")
+        return IOSSwitchport(interface=name, mode=mode, oper_mode=oper, admin_mode=admin)
+
+    class Snap:
+        def status(self, getter: str) -> GetterStatus:
+            return GetterStatus.OK
+
+        def get(self, getter: str) -> list[IOSSwitchport]:
+            return [
+                ios("GigabitEthernet1/0/1", "static access", "static access"),
+                ios("GigabitEthernet1/0/2", None, "dynamic auto"),  # down: no mode printed
+            ]
+
+    got = interfaces.port_modes(cast(IngestInput, SimpleNamespace(snapshot=Snap())))
+    assert got == {"GigabitEthernet1/0/1": "access", "GigabitEthernet1/0/2": ""}
+    assert interfaces._port_mode("GigabitEthernet1/0/2", got) is None
+
+
+def test_without_switchports_port_mode_is_left_alone() -> None:
+    assert set(modes(snapshot()).values()) == {None}
+
+
+def test_port_mode_is_sent_as_a_custom_field() -> None:
+    inp = resolved(with_switchports(NX_PORTS))
+    entities = {e.interface.name: e.interface for e in interfaces.build(inp)}
+    assert entities["Ethernet1/1"].custom_fields["port_mode"].text == "trunk"
+    assert entities["loopback0"].custom_fields["port_mode"].text == "routed"
+    assert "port_mode" not in entities["Ethernet1/2"].custom_fields
+
+
+def test_port_mode_is_read_back() -> None:
+    inp = resolved(with_switchports(NX_PORTS))
+    assert interfaces.verify(inp, applied(inp), timeout=0) == []
+    problems = interfaces.verify(inp, applied(inp, port_mode="access"), timeout=0)
+    assert problems == ["interface 'Ethernet1/1' port_mode is 'access', expected 'trunk'"]
+
+
+def test_the_port_mode_field_must_exist() -> None:
+    report = CheckReport()
+    interfaces.check(resolved(), netbox(custom_fields=[]), report)
+    assert report.errors == [
+        "custom field 'port_mode' doesn't exist: create it in NetBox (Customization > Custom "
+        "Fields: object type DCIM > Interface, type Text) (D40)"
+    ]
