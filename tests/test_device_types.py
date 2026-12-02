@@ -207,6 +207,18 @@ def test_unknown_part_number_is_an_error_and_the_rest_continue() -> None:
     assert len(writer.types) == 1
 
 
+def test_a_model_only_placeholders_want_may_be_missing() -> None:
+    report = import_types(
+        {("Cisco", "AIR-AP9999"): ["sw1 neighbour"]},
+        Source(),
+        empty_netbox(),
+        None,
+        optional={("Cisco", "AIR-AP9999")},
+    )
+    assert report.ok
+    assert "its placeholders get the generic type" in report.skipped[0]
+
+
 def test_long_device_lists_are_cut_short() -> None:
     devices = [f"sw{i:02}" for i in range(8)]
     report = import_types({("Cisco", "NOPE"): devices}, Source(), empty_netbox(), None)

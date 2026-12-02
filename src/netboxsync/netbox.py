@@ -76,6 +76,8 @@ class DeviceRecord:
     device_type: str | None
     platform: str | None
     #: Addresses with their mask, e.g. "10.0.0.5/24".
+    #: How a placeholder is told apart (D41): status planned, this description.
+    description: str = ""
     primary_ip4: str | None = None
     primary_ip6: str | None = None
 
@@ -487,6 +489,7 @@ def _device(data: dict[str, Any]) -> DeviceRecord:
         platform=_nested(data.get("platform")),
         primary_ip4=_nested(data.get("primary_ip4"), "address"),
         primary_ip6=_nested(data.get("primary_ip6"), "address"),
+        description=data.get("description") or "",
     )
 
 

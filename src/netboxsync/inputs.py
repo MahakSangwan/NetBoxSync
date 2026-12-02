@@ -81,6 +81,14 @@ class IngestInput:
     neighbours: Mapping[str, tuple[FarDevice, ...]] | None = None
     #: Domains a hostname may end with, from the settings file (D42).
     domains: tuple[str, ...] = ()
+    #: For placeholders: NetBox's type per CDP part number, with its interface
+    #: template names; a part number missing here gets the generic type (D41).
+    neighbour_types: Mapping[str, tuple[DeviceTypeRecord, frozenset[str]]] = field(
+        default_factory=dict
+    )
+    #: The other devices this run ingests (hostnames): neighbours among them
+    #: get no placeholder; their own ingest makes the cable (D41).
+    in_run: tuple[str, ...] = ()
 
     @property
     def driver(self) -> Driver:

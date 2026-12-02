@@ -12,7 +12,7 @@ A type whose import fails halfway is deleted again, so a retry starts clean.
 
 import logging
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -166,12 +166,16 @@ def import_types(
     source: TypeSource,
     reader: NetBoxReader,
     writer: NetBoxWriter | None,
+    *,
+    optional: Collection[tuple[str, str]] = (),
 ) -> ImportReport:
     """Import each (manufacturer, part number) NetBox doesn't have yet.
 
     `wanted` maps each to the devices (labels) that have it, named in errors
     and warnings; empty for a part number asked for by hand. With `writer`
-    None nothing is written: the report says what would be.
+    None nothing is written: the report says what would be. An `optional`
+    one the library can't give is skipped, not an error: only placeholders
+    want it, and they fall back to a generic type (D41).
     """
     report = ImportReport()
     for (manufacturer, part_number), devices in sorted(wanted.items()):
@@ -202,7 +206,12 @@ def import_types(
         try:
             prepared = prepare(source.find(manufacturer, part_number))
         except LibraryError as exc:
-            report.errors.append(f"{exc}{who}")
+            if (manufacturer, part_number) in optional:
+                report.skipped.append(
+                    f"{what}: not imported ({exc}); its placeholders get the generic type{who}"
+                )
+            else:
+                report.errors.append(f"{exc}{who}")
             continue
         if prepared.definition.note:
             report.warnings.append(f"{what}: {prepared.definition.note}{who}")

@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
 
-from netboxsync import __version__, ingest
+from netboxsync import __version__, cables, ingest
 from netboxsync.collect import CollectError, collect, open_device
 from netboxsync.config import ConfigError, DeviceFile, load_device_file
 from netboxsync.device_types import import_types
@@ -372,6 +372,18 @@ def wanted_types(snapshots: Mapping[str, Snapshot]) -> dict[tuple[str, str], lis
     return wanted
 
 
+def neighbour_types(
+    snapshots: Mapping[str, Snapshot], wanted: Mapping[tuple[str, str], list[str]]
+) -> tuple[dict[tuple[str, str], list[str]], set[tuple[str, str]]]:
+    """`wanted` plus the CDP neighbours' models, for placeholders (D41); and
+    which of them only placeholders want, so the library missing them is fine."""
+    merged = {key: list(labels) for key, labels in wanted.items()}
+    for label, snapshot in snapshots.items():
+        for part in sorted(cables.neighbour_models(snapshot)):
+            merged.setdefault((cables.CISCO, part), []).append(f"{label} neighbour")
+    return merged, set(merged) - set(wanted)
+
+
 def _latest_snapshots(snapshot_dir: Path) -> dict[str, Snapshot]:
     """Each device's newest snapshot under `snapshot_dir`."""
     found = {}
@@ -394,14 +406,17 @@ def _local_types_dir(args: argparse.Namespace) -> Path | None:
 
 
 def _run_import(
-    args: argparse.Namespace, wanted: dict[tuple[str, str], list[str]], reader: NetBoxReader
+    args: argparse.Namespace,
+    wanted: dict[tuple[str, str], list[str]],
+    reader: NetBoxReader,
+    optional: set[tuple[str, str]] | None = None,
 ) -> bool:
     """Import what NetBox lacks; logs the outcome and returns whether it worked."""
     local_dir = _local_types_dir(args)
     local = load_local_types(local_dir) if local_dir else []
     source = TypeSource(Library(args.library_ref, cache_dir=args.library_cache), local)
     writer = None if args.dry_run else PynetboxWriter.from_env()
-    report = import_types(wanted, source, reader, writer)
+    report = import_types(wanted, source, reader, writer, optional=optional or set())
     for line in report.skipped:
         log.info("%s", line)
     for line in report.imported:
@@ -419,6 +434,7 @@ def _import_types(args: argparse.Namespace) -> int:
     if args.part_number and args.device_files:
         raise ConfigError("give device files or --part-number, not both")
     missing = False
+    optional: set[tuple[str, str]] = set()
     if args.part_number:
         wanted: dict[tuple[str, str], list[str]] = {
             (args.manufacturer, pn): [] for pn in args.part_number
@@ -432,18 +448,19 @@ def _import_types(args: argparse.Namespace) -> int:
             except SnapshotError as exc:
                 log.error("%s: %s; collect it first", label, exc)
                 missing = True
-        wanted = wanted_types(snapshots)
+        wanted, optional = neighbour_types(snapshots, wanted_types(snapshots))
     else:
         if not args.snapshot_dir.is_dir():
             raise ConfigError(
                 f"{args.snapshot_dir}: no snapshots; collect first, or use --part-number"
             )
-        wanted = wanted_types(_latest_snapshots(args.snapshot_dir))
+        latest = _latest_snapshots(args.snapshot_dir)
+        wanted, optional = neighbour_types(latest, wanted_types(latest))
         if not wanted:
             raise ConfigError(
                 f"{args.snapshot_dir}: no snapshots; collect first, or use --part-number"
             )
-    ok = _run_import(args, wanted, PynetboxReader.from_env()) if wanted else True
+    ok = _run_import(args, wanted, PynetboxReader.from_env(), optional) if wanted else True
     return EXIT_OK if ok and not missing else EXIT_FAILED
 
 
@@ -584,11 +601,13 @@ def _run_ingest(args: argparse.Namespace, runs: list[DeviceRun]) -> None:
     if reader is not None:
         snapshots = {r.label: r.snapshot for r in ready if r.snapshot is not None}
         try:
-            _run_import(args, wanted_types(snapshots), reader)
+            wanted, optional = neighbour_types(snapshots, wanted_types(snapshots))
+            _run_import(args, wanted, reader, optional)
         except (LibraryError, NetBoxError, ConfigError) as exc:
             # A device whose type is still missing fails its own check (D36).
             log.error("import-types failed: %s", exc)
 
+    args.hostnames = _hostnames(ready)
     run_id = new_run_id()
     for run in ready:
         try:
@@ -599,6 +618,16 @@ def _run_ingest(args: argparse.Namespace, runs: list[DeviceRun]) -> None:
             continue
         if not run.done:
             run.fail(run.failed_at or "ingest")
+
+
+def _hostnames(runs: list[DeviceRun]) -> tuple[str, ...]:
+    return tuple(r.snapshot.get("facts").hostname for r in runs if r.snapshot is not None)
+
+
+def _others(args: argparse.Namespace, snapshot: Snapshot) -> tuple[str, ...]:
+    """The run's other devices: no placeholders for them (D41)."""
+    me = snapshot.get("facts").hostname
+    return tuple(h for h in getattr(args, "hostnames", ()) if h != me)
 
 
 def _summary(runs: list[DeviceRun], done: str) -> int:
@@ -623,7 +652,13 @@ def _ingest_one(
     assert run.snapshot is not None
     assert run.snapshot_path is not None
     label, path = run.label, run.snapshot_path
-    inp = resolve(run.device_file, run.snapshot, reader, domains=args.settings.domains)
+    inp = resolve(
+        run.device_file,
+        run.snapshot,
+        reader,
+        domains=args.settings.domains,
+        in_run=_others(args, run.snapshot),
+    )
     if reader is not None and _check(run.device_file, label, inp, reader) != EXIT_OK:
         run.failed_at = "check"
         return False

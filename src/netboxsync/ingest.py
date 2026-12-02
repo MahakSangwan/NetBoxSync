@@ -95,6 +95,14 @@ def _verify_primary(inp: IngestInput, reader: NetBoxReader, timeout: float) -> l
     return addresses.verify_primary(inp, reader, timeout=timeout)
 
 
+def _verify_placeholders(inp: IngestInput, reader: NetBoxReader, timeout: float) -> list[str]:
+    return cables.verify_placeholders(inp, reader, timeout=timeout)
+
+
+def _verify_placeholder_ports(inp: IngestInput, reader: NetBoxReader, timeout: float) -> list[str]:
+    return cables.verify_placeholder_ports(inp, reader, timeout=timeout)
+
+
 def _verify_cables(inp: IngestInput, reader: NetBoxReader, timeout: float) -> list[str]:
     return cables.verify(inp, reader, timeout=timeout)
 
@@ -125,6 +133,19 @@ SLICES: list[Slice] = [
     ),
     Slice("IP addresses", addresses.build, addresses.check, _verify_addresses),
     Slice("primary IP", addresses.build_primary, _checked_with_addresses, _verify_primary),
+    # Neighbours NetBox doesn't have; then their ports, once the device is there (D41).
+    Slice(
+        "placeholders",
+        cables.build_placeholders,
+        cables.check_placeholders,
+        _verify_placeholders,
+    ),
+    Slice(
+        "placeholder ports",
+        cables.build_placeholder_ports,
+        cables.checked_with_cables,
+        _verify_placeholder_ports,
+    ),
     # Diode can't delete: a cable CDP/LLDP contradicts goes first, through the API (D41).
     Slice(
         "stale cables",
@@ -149,9 +170,13 @@ def resolve(
     reader: NetBoxReader | None,
     *,
     domains: tuple[str, ...] = (),
+    in_run: tuple[str, ...] = (),
 ) -> IngestInput:
-    """The ingest input, with what NetBox has (when there's a reader)."""
-    inp = IngestInput(device_file, snapshot, domains=domains)
+    """The ingest input, with what NetBox has (when there's a reader).
+
+    `in_run`: the hostnames of the other devices this run ingests (D41).
+    """
+    inp = IngestInput(device_file, snapshot, domains=domains, in_run=in_run)
     if reader is None:
         return inp
     found = devices.netbox_device_types(inp, reader)
@@ -196,5 +221,7 @@ def resolve(
         vlans=tuple(reader.vlans(sorted(vlans.device_vlans(inp)))),
         location_path=devices.location_path(device_file, reader),
         domains=domains,
+        in_run=in_run,
     )
-    return replace(resolved, neighbours=cables.resolve(resolved, reader))
+    neighbours, placeholder_types = cables.resolve(resolved, reader)
+    return replace(resolved, neighbours=neighbours, neighbour_types=placeholder_types)

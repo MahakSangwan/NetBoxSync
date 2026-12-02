@@ -257,6 +257,8 @@ def test_slices_run_in_order() -> None:
         "shared IP addresses",
         "IP addresses",
         "primary IP",
+        "placeholders",
+        "placeholder ports",
         "stale cables",
         "cables",
     ]

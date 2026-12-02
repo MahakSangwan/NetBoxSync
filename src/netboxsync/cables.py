@@ -11,7 +11,14 @@ that device's interfaces, as reported or with a Cisco abbreviation expanded.
 Diode matches a cable by its exact ends, so one NetBox already has (traced
 through patch panels) is left alone. CDP/LLDP wins: a different cable on
 either end is deleted first, with the write token (Diode can't delete).
-Neighbours NetBox doesn't have get no cable yet (placeholders: D41 slice b).
+
+A neighbour NetBox doesn't have becomes a placeholder device (status
+planned, description "placeholder: ..."), unless it's another device of this
+run: its own ingest makes the cable. A placeholder's type is NetBox's for the
+part number in its CDP platform, imported like any other, else a generic
+`Placeholder` type; its role comes from its capabilities. Ports its type
+doesn't have are created as `other`. A device being onboarded that has a
+placeholder is an error until adopting one is built (D41 slice b2).
 """
 
 import ipaddress
@@ -24,10 +31,14 @@ from typing import Any
 
 from netboxlabs.diode.sdk.ingester import (
     Cable,
+    CustomFieldValue,
     Device,
+    DeviceRole,
+    DeviceType,
     Entity,
     GenericObject,
     Interface,
+    Manufacturer,
     Site,
 )
 
@@ -36,18 +47,31 @@ from netboxsync.addresses import poll
 from netboxsync.diode import TAG
 from netboxsync.inputs import FarDevice, IngestInput
 from netboxsync.netbox import (
+    CHASSIS_SERIAL_FIELD,
     CheckReport,
     DeviceRecord,
+    DeviceTypeRecord,
     InterfaceRecord,
     NetBoxError,
     NetBoxReader,
 )
 from netboxsync.netbox_write import CableWriter
 from netboxsync.settings import strip_domain
-from netboxsync.snapshot import GetterStatus
+from netboxsync.snapshot import GetterStatus, Snapshot
 
 ACTIVE = "active"
+PLANNED = "planned"
+#: How a placeholder is told from a device (D41), with status planned.
+PLACEHOLDER_PREFIX = "placeholder:"
+#: The type of a placeholder whose model NetBox and the library don't have.
+GENERIC_MODEL = "Placeholder"
+CISCO, UNKNOWN = "Cisco", "Unknown"
+OTHER = "other"
 MAX_LISTED = 10
+_MAC = re.compile(
+    r"^([0-9a-f]{4}\.){2}[0-9a-f]{4}$|^([0-9a-f]{2}[:-]){5}[0-9a-f]{2}$", re.IGNORECASE
+)
+_SERIAL = re.compile(r"\(([A-Za-z0-9]+)\)")
 #: Cisco abbreviations, lower case, to the full name's start (D41).
 _ABBREVIATIONS = {
     "fa": "FastEthernet",
@@ -134,9 +158,19 @@ class Neighbour:
     """What one local port reports, merged over CDP and LLDP."""
 
     local: str
+    #: Its clean name, lower case: the key to NetBox's devices.
     name: str
     port: str
     protocol: str
+    #: Its clean name as reported.
+    display: str = ""
+    #: CDP platform, e.g. "cisco WS-C3850-24T".
+    platform: str | None = None
+    capabilities: tuple[str, ...] = ()
+    #: The serial an NX-OS neighbour puts in brackets after its name.
+    serial: str | None = None
+    #: LLDP's port description.
+    port_description: str | None = None
 
 
 def neighbours(inp: IngestInput) -> tuple[list[Neighbour], list[str], list[str]]:
@@ -168,8 +202,80 @@ def neighbours(inp: IngestInput) -> tuple[list[Neighbour], list[str], list[str]]
             disagree.append(f"{local}: {listed}")
             continue
         (name, port) = ends.pop()
-        found.append(Neighbour(local, name, port, with_port[0].protocol))
+        first = with_port[0]
+        serial = _SERIAL.search(first.remote_name or "")
+        found.append(
+            Neighbour(
+                local,
+                name,
+                port,
+                first.protocol,
+                display=clean_name(first.remote_name),
+                platform=next((r.remote_platform for r in cdp if r.remote_platform), None),
+                capabilities=tuple(sorted({c for r in records for c in r.capabilities})),
+                serial=serial.group(1) if serial else None,
+                port_description=next(
+                    (r.remote_port_description for r in records if r.remote_port_description),
+                    None,
+                ),
+            )
+        )
     return found, disagree, sorted(portless)
+
+
+def part_number(platform: str | None) -> str | None:
+    """The part number in a CDP platform: "cisco WS-C3850-24T" -> "WS-C3850-24T".
+
+    None when what's left has spaces ("Cisco IP Phone 8845"): not a part number.
+    """
+    if not platform:
+        return None
+    text = platform.strip()
+    if text.lower().startswith("cisco "):
+        text = text[len("cisco ") :].strip()
+    return text if text and " " not in text else None
+
+
+def neighbour_models(snapshot: Snapshot) -> set[str]:
+    """Part numbers in a snapshot's CDP neighbours, for the type import (D41)."""
+    if snapshot.status("neighbors") is not GetterStatus.OK:
+        return set()
+    return {
+        part
+        for n in snapshot.get("neighbors")
+        if n.protocol == "cdp" and (part := part_number(n.remote_platform))
+    }
+
+
+def role_of(capabilities: tuple[str, ...]) -> str:
+    """A placeholder's role from what it advertises (D41)."""
+    caps = " ".join(capabilities).lower()
+    if "phone" in caps:
+        return "phone"
+    if "wlan" in caps or "access point" in caps or "trans-bridge" in caps:
+        return "access-point"
+    if "switch" in caps or "bridge" in caps:
+        return "switch"
+    if "router" in caps:
+        return "router"
+    if "host" in caps or "station" in caps:
+        return "server"
+    return "unknown"
+
+
+def is_placeholder(device: DeviceRecord) -> bool:
+    return device.status == PLANNED and device.description.startswith(PLACEHOLDER_PREFIX)
+
+
+def same_name(a: str, b: str, domains: tuple[str, ...]) -> bool:
+    """Two hostnames that may be one device: whole, without a listed domain, or up to a dot."""
+    a, b = a.lower(), b.lower()
+    return (
+        a == b
+        or strip_domain(a, domains) == strip_domain(b, domains)
+        or a.startswith(b + ".")
+        or b.startswith(a + ".")
+    )
 
 
 @dataclass(frozen=True)
@@ -192,13 +298,39 @@ class Removal:
     why: str
 
 
+@dataclass(frozen=True)
+class Placeholder:
+    """A device NetBox doesn't have, seen as a neighbour (D41)."""
+
+    name: str
+    site: str
+    manufacturer: str
+    model: str
+    role: str
+    description: str
+    chassis_serial: str
+    #: False: the generic type, the model wasn't found.
+    typed: bool
+
+
+@dataclass(frozen=True)
+class PlaceholderPort:
+    device: str
+    site: str | None
+    name: str
+
+
 @dataclass
 class CablePlan:
     links: list[Link] = field(default_factory=list)
+    placeholders: list[Placeholder] = field(default_factory=list)
+    #: Ports to create on placeholders, new ones or ones NetBox has.
+    placeholder_ports: list[PlaceholderPort] = field(default_factory=list)
+    #: Neighbours that are other devices of this run.
+    in_run: list[str] = field(default_factory=list)
     #: Already in NetBox as reported.
     agreeing: list[Link] = field(default_factory=list)
     removals: list[Removal] = field(default_factory=list)
-    not_in_netbox: list[str] = field(default_factory=list)
     ambiguous: list[str] = field(default_factory=list)
     unknown_ports: list[str] = field(default_factory=list)
     disagree: list[str] = field(default_factory=list)
@@ -213,6 +345,33 @@ def _ends_at(record: InterfaceRecord | None, device: str, port: str) -> bool:
     )
 
 
+def _placeholder_port(n: Neighbour) -> str:
+    """A placeholder's port: CDP's, expanded; an LLDP MAC address gives way to the port
+    description."""
+    if n.protocol == "lldp" and _MAC.match(n.port):
+        return n.port_description or n.port
+    return expand(n.port)
+
+
+def _placeholder(inp: IngestInput, n: Neighbour) -> Placeholder:
+    name = strip_domain(n.display, inp.domains)
+    part = part_number(n.platform)
+    found = inp.neighbour_types.get(part) if part else None
+    manufacturer = CISCO if n.protocol == "cdp" else UNKNOWN
+    return Placeholder(
+        name=name,
+        site=inp.device_file.site,
+        manufacturer=found[0].manufacturer or manufacturer if found else manufacturer,
+        model=found[0].model if found else GENERIC_MODEL,
+        role=role_of(n.capabilities),
+        description=(
+            f"{PLACEHOLDER_PREFIX} seen by {inp.facts.hostname} {n.local} via {n.protocol.upper()}"
+        ),
+        chassis_serial=n.serial or f"{PLACEHOLDER_PREFIX}{name}",
+        typed=found is not None,
+    )
+
+
 def plan(inp: IngestInput) -> CablePlan:
     result = CablePlan()
     if inp.neighbours is None or inp.interface_view is None:
@@ -220,23 +379,43 @@ def plan(inp: IngestInput) -> CablePlan:
     found, result.disagree, result.portless = neighbours(inp)
     hostname = inp.facts.hostname
     ours = inp.interface_view.records
-    wanted: list[tuple[Link, InterfaceRecord]] = []
+    wanted: list[tuple[Link, InterfaceRecord | None]] = []
+    new: dict[str, Placeholder] = {}
+    ports: dict[tuple[str, str], PlaceholderPort] = {}
     for n in found:
         matches = inp.neighbours.get(n.name, ())
-        if not matches:
-            result.not_in_netbox.append(f"{n.name} ({n.local})")
-            continue
         if len(matches) > 1:
             names = ", ".join(repr(m.record.name) for m in matches)
             result.ambiguous.append(f"{n.local}: neighbour {n.name!r} matches devices {names}")
             continue
-        far = matches[0]
-        port = _find_port(far, n.port)
-        if port is None:
-            result.unknown_ports.append(f"{n.local}: {far.record.name} has no {n.port!r}")
+        if matches:
+            far = matches[0]
+            port = _find_port(far, n.port)
+            if port is not None:
+                link = Link(n.local, far.record.name, far.record.site, port.name, n.protocol)
+                wanted.append((link, port))
+            elif is_placeholder(far.record):
+                name = _placeholder_port(n)
+                pp = PlaceholderPort(far.record.name, far.record.site, name)
+                ports.setdefault((pp.device.lower(), name.lower()), pp)
+                wanted.append((Link(n.local, pp.device, pp.site, name, n.protocol), None))
+            else:
+                result.unknown_ports.append(f"{n.local}: {far.record.name} has no {n.port!r}")
             continue
-        link = Link(n.local, far.record.name, far.record.site, port.name, n.protocol)
-        wanted.append((link, port))
+        if any(same_name(n.display, other, inp.domains) for other in inp.in_run):
+            result.in_run.append(f"{n.display} ({n.local})")
+            continue
+        ph = new.setdefault(strip_domain(n.display, inp.domains).lower(), _placeholder(inp, n))
+        name = _placeholder_port(n)
+        templates = inp.neighbour_types.get(part_number(n.platform) or "", (None, frozenset()))[1]
+        if ph.typed and name in templates:
+            pass  # NetBox creates it with the device
+        else:
+            pp = PlaceholderPort(ph.name, ph.site, name)
+            ports.setdefault((pp.device.lower(), name.lower()), pp)
+        wanted.append((Link(n.local, ph.name, ph.site, name, n.protocol), None))
+    result.placeholders = sorted(new.values(), key=lambda p: p.name.lower())
+    result.placeholder_ports = sorted(ports.values(), key=lambda p: (p.device.lower(), p.name))
 
     # Two of our ports can't both be cabled to one far port.
     claims: dict[tuple[str, str], list[Link]] = defaultdict(list)
@@ -264,7 +443,8 @@ def plan(inp: IngestInput) -> CablePlan:
                 Removal(mine.cable_id, f"cable #{mine.cable_id} {link.local} <-> {to}: {why}")
             )
         if (
-            far_port.cable_id is not None
+            far_port is not None
+            and far_port.cable_id is not None
             and far_port.cable_id not in removed
             and not _ends_at(far_port, hostname, link.local)
         ):
@@ -282,28 +462,53 @@ def plan(inp: IngestInput) -> CablePlan:
     return result
 
 
-def far_names(inp: IngestInput) -> set[str]:
-    """The neighbour names to look up in NetBox."""
+def lookup(name: str, reader: NetBoxReader, domains: tuple[str, ...]) -> list[DeviceRecord]:
+    """The NetBox devices a hostname may be (`match`), in any site."""
+    return match(name.lower(), candidates(name, reader, domains), domains)
+
+
+def candidates(name: str, reader: NetBoxReader, domains: tuple[str, ...]) -> list[DeviceRecord]:
+    """Every NetBox device whose name may be this hostname's, before `match` picks."""
+    key = name.lower()
+    seen: dict[int, DeviceRecord] = {}
+    for prefix in _dotted_prefixes(key):
+        seen.update((d.id, d) for d in reader.devices(name=prefix))
+    seen.update((d.id, d) for d in reader.devices(name_prefix=key + "."))
+    short = strip_domain(key, domains)
+    if short != key:
+        seen.update((d.id, d) for d in reader.devices(name=short))
+        seen.update((d.id, d) for d in reader.devices(name_prefix=short + "."))
+    return list(seen.values())
+
+
+def resolve(
+    inp: IngestInput, reader: NetBoxReader
+) -> tuple[dict[str, tuple[FarDevice, ...]], dict[str, tuple[DeviceTypeRecord, frozenset[str]]]]:
+    """NetBox's devices for each neighbour name, with their interfaces; and the
+    types placeholders would get, by part number."""
+    devices: dict[str, tuple[FarDevice, ...]] = {}
+    types: dict[str, tuple[DeviceTypeRecord, frozenset[str]]] = {}
     found, _, _ = neighbours(inp)
-    return {n.name for n in found}
-
-
-def resolve(inp: IngestInput, reader: NetBoxReader) -> dict[str, tuple[FarDevice, ...]]:
-    """NetBox's devices for each neighbour name, with their interfaces."""
-    result: dict[str, tuple[FarDevice, ...]] = {}
-    for name in sorted(far_names(inp)):
-        seen: dict[int, DeviceRecord] = {}
-        for prefix in _dotted_prefixes(name):
-            seen.update((d.id, d) for d in reader.devices(name=prefix))
-        seen.update((d.id, d) for d in reader.devices(name_prefix=name + "."))
-        short = strip_domain(name, inp.domains)
-        if short != name:
-            seen.update((d.id, d) for d in reader.devices(name_prefix=short + "."))
-        records = match(name, list(seen.values()), inp.domains)
-        result[name] = tuple(
+    for n in sorted(found, key=lambda n: n.name):
+        if n.name in devices:
+            continue
+        # An advertised serial is the surest key (D18), then the name.
+        records = reader.devices(chassis_serial=n.serial) if n.serial else []
+        if len(records) != 1:
+            records = lookup(n.name, reader, inp.domains)
+        devices[n.name] = tuple(
             FarDevice(d, {i.name: i for i in reader.interfaces(d.id)}) for d in records
         )
-    return result
+        part = part_number(n.platform)
+        if not records and part and part not in types:
+            typed = [
+                t
+                for t in reader.device_types(part_number=part)
+                if t.manufacturer == CISCO and t.part_number == part
+            ]
+            if len(typed) == 1:
+                types[part] = (typed[0], frozenset(reader.interface_templates(typed[0].id)))
+    return devices, types
 
 
 # -- checking ------------------------------------------------------------------
@@ -334,10 +539,27 @@ def check(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
             f"{len(p.removals)} cable(s) deleted with the write token, CDP/LLDP wins (D41): "
             + _listed([r.why for r in p.removals])
         )
-    if p.not_in_netbox:
-        report.warnings.append(
-            f"{len(p.not_in_netbox)} neighbour(s) aren't in NetBox, so no cable yet "
-            f"(placeholders come with D41 slice b): {_listed(p.not_in_netbox)}"
+    if p.placeholders:
+        report.creates.append(
+            f"{len(p.placeholders)} placeholder device(s) (D41): "
+            + _listed([f"{ph.name} ({ph.role}, {ph.model})" for ph in p.placeholders])
+        )
+        generic = [ph.name for ph in p.placeholders if not ph.typed]
+        if generic:
+            report.warnings.append(
+                f"{len(generic)} placeholder(s) get the generic type {GENERIC_MODEL!r}: their "
+                "model isn't in NetBox or the library, or wasn't advertised; onboarding one "
+                f"later means deleting it first (D29): {_listed(generic)}"
+            )
+    if p.placeholder_ports:
+        report.creates.append(
+            f"{len(p.placeholder_ports)} placeholder port(s) as {OTHER!r}: "
+            + _listed([f"{pp.device} {pp.name}" for pp in p.placeholder_ports])
+        )
+    if p.in_run:
+        report.updates.append(
+            f"{len(p.in_run)} neighbour(s) are devices of this run, so no placeholder; "
+            f"their own ingest makes the cable: {_listed(p.in_run)}"
         )
     if p.unknown_ports:
         report.warnings.append(
@@ -358,6 +580,18 @@ def check(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
 
 def checked_with_cables(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
     """The stale cables are checked with the cables (one plan)."""
+
+
+def check_placeholders(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
+    """A device being onboarded mustn't have a placeholder yet (adopting: D41 b2)."""
+    hostname = inp.facts.hostname
+    for d in candidates(hostname, reader, inp.domains):
+        if is_placeholder(d) and same_name(hostname, d.name, inp.domains):
+            report.errors.append(
+                f"NetBox has placeholder #{d.id} {d.name!r} in site {d.site!r} for this device "
+                f"({d.description}); adopting it isn't built yet (D41 slice b2): delete it in "
+                "NetBox first, and its cables come back as devices are ingested"
+            )
 
 
 # -- writing -------------------------------------------------------------------
@@ -410,6 +644,96 @@ def build(inp: IngestInput) -> list[Any]:
         )
         for link in plan(inp).links
     ]
+
+
+def build_placeholders(inp: IngestInput) -> list[Any]:
+    return [
+        Entity(
+            device=Device(
+                name=ph.name,
+                site=Site(name=ph.site),
+                role=DeviceRole(name=ph.role),
+                device_type=DeviceType(
+                    model=ph.model, manufacturer=Manufacturer(name=ph.manufacturer)
+                ),
+                status=PLANNED,
+                description=ph.description,
+                custom_fields={CHASSIS_SERIAL_FIELD: CustomFieldValue(text=ph.chassis_serial)},
+                tags=[TAG],
+            )
+        )
+        for ph in plan(inp).placeholders
+    ]
+
+
+def build_placeholder_ports(inp: IngestInput) -> list[Any]:
+    return [
+        Entity(
+            interface=Interface(
+                name=pp.name,
+                device=Device(name=pp.device, site=Site(name=pp.site)),
+                type=OTHER,
+                tags=[TAG],
+            )
+        )
+        for pp in plan(inp).placeholder_ports
+    ]
+
+
+def _placeholder_ids(names: list[str], reader: NetBoxReader) -> dict[str, int | None]:
+    found: dict[str, int | None] = {}
+    for name in names:
+        records = [d for d in reader.devices(name=name) if d.name.lower() == name.lower()]
+        found[name] = records[0].id if len(records) == 1 else None
+    return found
+
+
+def verify_placeholders(
+    inp: IngestInput,
+    reader: NetBoxReader,
+    *,
+    timeout: float = 60.0,
+    interval: float = 3.0,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> list[str]:
+    placeholders = plan(inp).placeholders
+    if not placeholders:
+        return []
+
+    def compare() -> list[str]:
+        ids = _placeholder_ids([ph.name for ph in placeholders], reader)
+        return [f"placeholder {name!r} isn't in NetBox" for name, i in ids.items() if i is None]
+
+    return poll(compare, timeout, interval, sleep, clock)
+
+
+def verify_placeholder_ports(
+    inp: IngestInput,
+    reader: NetBoxReader,
+    *,
+    timeout: float = 60.0,
+    interval: float = 3.0,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> list[str]:
+    ports = plan(inp).placeholder_ports
+    if not ports:
+        return []
+
+    def compare() -> list[str]:
+        ids = _placeholder_ids(sorted({pp.device for pp in ports}), reader)
+        have: dict[str, set[str]] = {
+            name: {i.name for i in reader.interfaces(i_d)} if i_d is not None else set()
+            for name, i_d in ids.items()
+        }
+        return [
+            f"placeholder {pp.device!r} has no port {pp.name!r}"
+            for pp in ports
+            if pp.name not in have[pp.device]
+        ]
+
+    return poll(compare, timeout, interval, sleep, clock)
 
 
 def verify(

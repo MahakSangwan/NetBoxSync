@@ -1,12 +1,13 @@
 """Cables from CDP/LLDP neighbours (D41, slice a)."""
 
+from dataclasses import replace
 from typing import Any
 
 from netsdk.cisco.nxos import NXOSNeighbor
 
 from netboxsync import cables, ingest
 from netboxsync.inputs import IngestInput
-from netboxsync.netbox import CheckReport, DeviceRecord, InterfaceRecord
+from netboxsync.netbox import CheckReport, DeviceRecord, DeviceTypeRecord, InterfaceRecord
 from netboxsync.snapshot import GetterResult, GetterStatus, Snapshot, dump_result
 from tests.conftest import device_file
 from tests.test_devices import record
@@ -16,9 +17,9 @@ from tests.test_netbox_check import FakeNetBox
 ME = "sw1.example.net"
 
 
-def nb(local: str, name: str, port: str | None, protocol: str = "cdp") -> NXOSNeighbor:
+def nb(local: str, name: str, port: str | None, protocol: str = "cdp", **kw: Any) -> NXOSNeighbor:
     return NXOSNeighbor(
-        protocol=protocol, local_interface=local, remote_name=name, remote_port=port
+        protocol=protocol, local_interface=local, remote_name=name, remote_port=port, **kw
     )
 
 
@@ -221,9 +222,7 @@ def test_what_gets_no_cable_is_reported() -> None:
         "Ethernet1/1: neighbour 'sw2' matches devices 'sw2.corp.example.net', "
         "'sw2.lab.example.net': can't tell which, so no cable (D41)"
     ]
-    assert report.warnings == [
-        "1 neighbour(s) aren't in NetBox, so no cable yet (placeholders come with D41 "
-        "slice b): oob-sw (mgmt0)",
+    assert report.warnings[1:] == [
         "1 neighbour port(s) aren't in NetBox, so no cable: Ethernet1/2: sw3 has no 'Gi0/9'",
         "1 neighbour(s) didn't say their name or port, so no cable: Vlan10 (phone)",
     ]
@@ -313,3 +312,170 @@ def test_verify_reads_our_ports_back() -> None:
         port(100, "Ethernet1/1", cable_id=9, link_peer=(SW2.name, "Ethernet1/49"))
     ]
     assert cables.verify(inp, r, timeout=0) == []
+
+
+# -- placeholders (D41 b1) -------------------------------------------------------
+
+PHONE = nb(
+    "Ethernet1/1",
+    "SEP001122334455.company.com",
+    "Port 1",
+    remote_platform="Cisco IP Phone 8845",
+    capabilities=("host", "phone"),
+)
+ACCESS = nb(
+    "Ethernet1/2",
+    "ACC-SW-9.company.com",
+    "Gi1/0/48",
+    remote_platform="cisco WS-C3850-24T",
+    capabilities=("switch", "igmp"),
+)
+C3850 = DeviceTypeRecord(80, "Catalyst 3850-24T", "Cisco", 1.0, True, part_number="WS-C3850-24T")
+
+
+def with_types(**kw: Any) -> FakeNetBox:
+    r = reader(**kw)
+    r.type_list.append(C3850)
+    r.templates[80] = {"GigabitEthernet1/0/48": "1000base-t", "GigabitEthernet1/0/1": "1000base-t"}
+    return r
+
+
+def placeholders_of(inp: IngestInput) -> dict[str, cables.Placeholder]:
+    return {ph.name: ph for ph in cables.plan(inp).placeholders}
+
+
+def test_an_unknown_neighbour_becomes_a_placeholder() -> None:
+    r = with_types()
+    inp = ingest.resolve(device_file(), snap(PHONE, ACCESS), r, domains=("company.com",))
+    got = placeholders_of(inp)
+    phone, access = got["SEP001122334455"], got["ACC-SW-9"]
+    assert (phone.role, phone.model, phone.manufacturer, phone.typed) == (
+        "phone",
+        "Placeholder",
+        "Cisco",
+        False,
+    )
+    assert (access.role, access.model, access.typed) == ("switch", "Catalyst 3850-24T", True)
+    assert access.site == "NYC-DC01"
+    assert access.description == "placeholder: seen by sw1.example.net Ethernet1/2 via CDP"
+    assert access.chassis_serial == "placeholder:ACC-SW-9"
+    p = cables.plan(inp)
+    # The 3850's port comes from its type; the phone's generic type has none.
+    assert [(pp.device, pp.name) for pp in p.placeholder_ports] == [("SEP001122334455", "Port 1")]
+    assert sorted(str(link) for link in p.links) == [
+        "Ethernet1/1 <-> SEP001122334455 Port 1",
+        "Ethernet1/2 <-> ACC-SW-9 GigabitEthernet1/0/48",
+    ]
+
+
+def test_placeholder_entities() -> None:
+    r = with_types()
+    inp = ingest.resolve(device_file(), snap(ACCESS), r, domains=("company.com",))
+    [entity] = cables.build_placeholders(inp)
+    d = entity.device
+    assert (d.name, d.site.name, d.status, d.role.name) == (
+        "ACC-SW-9",
+        "NYC-DC01",
+        "planned",
+        "switch",
+    )
+    assert (d.device_type.model, d.device_type.manufacturer.name) == ("Catalyst 3850-24T", "Cisco")
+    assert d.custom_fields["chassis_serial"].text == "placeholder:ACC-SW-9"
+    assert cables.build_placeholder_ports(inp) == []
+
+
+def test_an_nxos_serial_is_the_placeholders_and_finds_a_device() -> None:
+    r = reader(others=[])
+    inp = resolved(snap(nb("Ethernet1/1", "N9K-9(FDO777)", "Eth1/1")), r)
+    assert placeholders_of(inp)["N9K-9"].chassis_serial == "FDO777"
+    # NetBox has it under another name: the serial finds it.
+    renamed = far(200, "core-9")
+    r = reader(others=[replace(renamed, chassis_serial="FDO777")], ports={200: SW2_PORTS})
+    inp = resolved(snap(nb("Ethernet1/1", "N9K-9(FDO777)", "Eth1/49")), r)
+    assert [link.device for link in cables.plan(inp).links] == ["core-9"]
+
+
+def test_lldp_mac_ports_take_the_port_description() -> None:
+    server = nb(
+        "Ethernet1/1",
+        "esx01",
+        "0011.2233.4455",
+        protocol="lldp",
+        remote_port_description="vmnic0",
+        capabilities=("station",),
+    )
+    inp = resolved(snap(server), reader())
+    ph = placeholders_of(inp)["esx01"]
+    assert (ph.role, ph.manufacturer) == ("server", "Unknown")
+    assert [pp.name for pp in cables.plan(inp).placeholder_ports] == ["vmnic0"]
+
+
+def test_one_placeholder_for_a_neighbour_on_two_ports() -> None:
+    inp = resolved(
+        snap(nb("Ethernet1/1", "acc-9", "Gi1/0/47"), nb("Ethernet1/2", "acc-9", "Gi1/0/48")),
+        reader(),
+    )
+    p = cables.plan(inp)
+    assert [ph.name for ph in p.placeholders] == ["acc-9"]
+    assert len(p.links) == 2
+
+
+def test_an_existing_placeholder_gets_new_ports() -> None:
+    ph = replace(
+        far(300, "acc-9"), status="planned", description="placeholder: seen by x y via CDP"
+    )
+    r = reader(others=[ph], ports={300: [port(300, "GigabitEthernet1/0/47")]})
+    inp = resolved(snap(nb("Ethernet1/1", "acc-9", "Gi1/0/48")), r)
+    p = cables.plan(inp)
+    assert p.placeholders == []
+    assert [(pp.device, pp.name) for pp in p.placeholder_ports] == [
+        ("acc-9", "GigabitEthernet1/0/48")
+    ]
+    assert p.unknown_ports == []
+
+
+def test_devices_of_this_run_get_no_placeholder() -> None:
+    inp = ingest.resolve(
+        device_file(),
+        snap(nb("Ethernet1/1", "acc-9.company.com", "Gi1/0/48")),
+        reader(),
+        in_run=("ACC-9",),
+    )
+    p = cables.plan(inp)
+    assert (p.placeholders, p.links) == ([], [])
+    assert p.in_run == ["acc-9.company.com (Ethernet1/1)"]
+
+
+def test_onboarding_a_device_with_a_placeholder_is_an_error_for_now() -> None:
+    ph = replace(far(300, "sw1"), status="planned", description="placeholder: seen by x y via CDP")
+    r = reader(others=[ph])
+    report = CheckReport()
+    cables.check_placeholders(resolved(snapshot(), r), r, report)
+    assert report.errors[0].startswith(
+        "NetBox has placeholder #300 'sw1' in site 'NYC-DC01' for this device"
+    )
+
+
+def test_role_from_capabilities() -> None:
+    assert cables.role_of(("router", "switch", "igmp")) == "switch"
+    assert cables.role_of(("router", "trans-bridge")) == "access-point"
+    assert cables.role_of(("router",)) == "router"
+    assert cables.role_of(("repeater",)) == "unknown"
+
+
+def test_part_numbers_from_cdp_platforms() -> None:
+    assert cables.part_number("cisco WS-C3850-24T") == "WS-C3850-24T"
+    assert cables.part_number("N9K-C93180YC-EX") == "N9K-C93180YC-EX"
+    assert cables.part_number("Cisco IP Phone 8845") is None
+    assert cables.part_number(None) is None
+
+
+def test_verify_placeholders_and_their_ports() -> None:
+    r = reader()
+    inp = resolved(snap(nb("Ethernet1/1", "acc-9", "Gi1/0/48")), r)
+    assert cables.verify_placeholders(inp, r, timeout=0) == ["placeholder 'acc-9' isn't in NetBox"]
+    r.device_list.append(far(300, "acc-9"))
+    assert cables.verify_placeholders(inp, r, timeout=0) == []
+    assert cables.verify_placeholder_ports(inp, r, timeout=0) == [
+        "placeholder 'acc-9' has no port 'GigabitEthernet1/0/48'"
+    ]
