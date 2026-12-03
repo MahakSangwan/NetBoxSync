@@ -34,7 +34,7 @@ from netboxsync.netbox import (
     check_device_file,
 )
 from netboxsync.netbox_write import PynetboxWriter
-from netboxsync.settings import load_settings
+from netboxsync.settings import load_settings, strip_domain
 from netboxsync.snapshot import (
     GetterStatus,
     Snapshot,
@@ -156,7 +156,7 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="don't connect to the devices; use their latest snapshots",
     )
-    p.add_argument("--workers", type=int, default=1, help="devices collected at once (default 1)")
+    _workers_arg(p)
     p.add_argument("--session-log-dir", type=Path, default=Path("session_logs"))
     p.add_argument(
         "--library-ref",
@@ -191,6 +191,12 @@ def _devices_arg(p: argparse.ArgumentParser) -> None:
 
 def _workers_arg(p: argparse.ArgumentParser) -> None:
     p.add_argument("--workers", type=int, default=1, help="devices collected at once (default 1)")
+    p.add_argument(
+        "--check-hostname",
+        action="store_true",
+        help="fail a device whose hostname isn't its file's name (a listed domain aside); "
+        "its snapshot isn't written (D43)",
+    )
 
 
 def _type_args(p: argparse.ArgumentParser) -> None:
@@ -344,6 +350,7 @@ def _snapshot(
 
 
 def _collect(args: argparse.Namespace) -> int:
+    args.settings = load_settings()
     return _over_devices(
         device_paths(args.device_files), "collected", lambda runs: _collect_runs(args, runs)
     )
@@ -538,6 +545,8 @@ def _collect_one(run: DeviceRun, args: argparse.Namespace) -> None:
     try:
         device = open_device(run.device_file, args.session_log_dir)
         snapshot = collect(device, DRIVERS[run.device_file.driver], run.label)
+        if not _hostname_ok(args, run, snapshot):
+            return
         run.snapshot_path = write_snapshot(snapshot, args.snapshot_dir)
     except Exception as exc:  # one device's failure doesn't stop the rest (D36)
         log.error("%s: collect failed: %s", run.label, exc)
@@ -549,6 +558,26 @@ def _collect_one(run: DeviceRun, args: argparse.Namespace) -> None:
     failed = [n for n, r in snapshot.getters.items() if r.status is GetterStatus.ERROR]
     if failed:
         log.warning("%s: getters that failed: %s", run.label, ", ".join(failed))
+
+
+def _hostname_ok(args: argparse.Namespace, run: DeviceRun, snapshot: Snapshot) -> bool:
+    """With --check-hostname: the device is the one its file is named after (D43)."""
+    if not args.check_hostname:
+        return True
+    hostname = snapshot.get("facts").hostname
+    domains = args.settings.domains
+    if strip_domain(hostname, domains).lower() == strip_domain(run.label, domains).lower():
+        return True
+    hint = "" if domains else "; if it's a domain, list it in netboxsync.yaml (D42)"
+    log.error(
+        "%s: the device's hostname is %r, not %r (--check-hostname); snapshot not written%s",
+        run.label,
+        hostname,
+        run.label,
+        hint,
+    )
+    run.fail("hostname")
+    return False
 
 
 def _over_devices(paths: list[Path], done: str, body: Callable[[list[DeviceRun]], None]) -> int:
@@ -591,6 +620,8 @@ def _run_ingest(args: argparse.Namespace, runs: list[DeviceRun]) -> None:
             except SnapshotError as exc:
                 log.error("%s: %s", run.label, exc)
                 run.fail("snapshot")
+                continue
+            _hostname_ok(args, run, run.snapshot)
     else:
         _collect_runs(args, runs)
 

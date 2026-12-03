@@ -255,3 +255,46 @@ def test_check_carries_on_past_a_failing_device(
 
 def test_check_snapshot_file_needs_one_device(devices: Path) -> None:
     assert cli.main(["check", str(devices), "--snapshot", "x.json"]) == cli.EXIT_INPUT
+
+
+# -- --check-hostname (D43) -------------------------------------------------------
+
+
+def test_check_hostname_fails_a_device_named_otherwise(
+    devices: Path, collected: list[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    # Every fake device reports hostname sw1.example.net.
+    (devices.parent / "netboxsync.yaml").write_text("domains: [example.net]\n")
+    code = cli.main(["collect", str(devices), "--check-hostname"])
+    assert code == cli.EXIT_FAILED
+    snapshots = devices.parent / "snapshots"
+    assert (snapshots / "sw1").is_dir()
+    assert not (snapshots / "sw2").exists()  # the wrong device: not written
+    assert "sw2: the device's hostname is 'sw1.example.net', not 'sw2'" in caplog.text
+    assert "failed at hostname" in caplog.text
+
+
+def test_check_hostname_hints_at_the_settings_without_domains(
+    devices: Path, collected: list[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    cli.main(["collect", str(devices / "sw1.yaml"), "--check-hostname"])
+    assert "list it in netboxsync.yaml" in caplog.text
+
+
+def test_without_the_option_names_arent_compared(devices: Path, collected: list[str]) -> None:
+    cli.main(["collect", str(devices / "sw2.yaml")])
+    assert (devices.parent / "snapshots" / "sw2").is_dir()
+
+
+def test_ingest_checks_the_snapshot_it_uses(
+    workdir: Path,
+    fake_netbox: FakeNetBox,
+    collected: list[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    code = cli.main(["ingest", "sw1.yaml", "--no-collect", "--dry-run", "--check-hostname"])
+    assert code == cli.EXIT_FAILED
+    assert "failed at hostname" in caplog.text
+    (workdir / "netboxsync.yaml").write_text("domains: [example.net]\n")
+    code = cli.main(["ingest", "sw1.yaml", "--no-collect", "--dry-run", "--check-hostname"])
+    assert code == cli.EXIT_OK

@@ -110,6 +110,12 @@ under `~/.cache/netboxsync`, and leaves types NetBox already has alone.
 
 `check` uses the newest snapshot unless `--snapshot FILE` is given; without
 any snapshot it checks the device file only.
+
+`collect --check-hostname` (and `ingest --check-hostname`) fails a device
+whose hostname isn't its file's name, ignoring case and any domain listed in
+`netboxsync.yaml`, and doesn't write its snapshot: `sw1.yaml` must reach `sw1`
+(or `sw1.company.com`). It catches a device file pointing at the wrong
+address (D43).
 Snapshots, session logs and dry-run output are written under the current
 directory and are gitignored.
 
