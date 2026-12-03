@@ -247,6 +247,7 @@ def test_verify_primary() -> None:
 
 def test_slices_run_in_order() -> None:
     assert [s.name for s in ingest.SLICES] == [
+        "adopt placeholder",
         "devices",
         "interfaces",
         "MAC addresses",

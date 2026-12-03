@@ -89,6 +89,17 @@ class IngestInput:
     #: The other devices this run ingests (hostnames): neighbours among them
     #: get no placeholder; their own ingest makes the cable (D41).
     in_run: tuple[str, ...] = ()
+    #: Placeholders NetBox has for this very device (D41 b2): by its name, or
+    #: by the serial an NX-OS neighbour advertised for it.
+    placeholders: tuple[DeviceRecord, ...] = ()
+
+    @property
+    def adopting(self) -> DeviceRecord | None:
+        """The placeholder this ingest takes over: the only one, of this device's type."""
+        if len(self.placeholders) != 1 or self.device_type is None:
+            return None
+        ph = self.placeholders[0]
+        return ph if ph.device_type_id == self.device_type.id else None
 
     @property
     def driver(self) -> Driver:

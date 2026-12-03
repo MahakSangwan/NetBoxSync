@@ -18,7 +18,7 @@ run: its own ingest makes the cable. A placeholder's type is NetBox's for the
 part number in its CDP platform, imported like any other, else a generic
 `Placeholder` type; its role comes from its capabilities. Ports its type
 doesn't have are created as `other`. A device being onboarded that has a
-placeholder is an error until adopting one is built (D41 slice b2).
+placeholder of its own type takes it over, cables and all (D41 b2).
 """
 
 import ipaddress
@@ -622,16 +622,107 @@ def checked_with_cables(inp: IngestInput, reader: NetBoxReader, report: CheckRep
     """The stale cables are checked with the cables (one plan)."""
 
 
-def check_placeholders(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
-    """A device being onboarded mustn't have a placeholder yet (adopting: D41 b2)."""
-    hostname = inp.facts.hostname
-    for d in candidates(hostname, reader, inp.domains):
-        if is_placeholder(d) and same_name(hostname, d.name, inp.domains):
-            report.errors.append(
-                f"NetBox has placeholder #{d.id} {d.name!r} in site {d.site!r} for this device "
-                f"({d.description}); adopting it isn't built yet (D41 slice b2): delete it in "
-                "NetBox first, and its cables come back as devices are ingested"
+def own_placeholders(inp: IngestInput, reader: NetBoxReader) -> tuple[DeviceRecord, ...]:
+    """Placeholders for this very device: by name, or by an advertised serial (D41 b2)."""
+    hostname, serial = inp.facts.hostname, inp.facts.serial_number
+    found = {
+        d.id: d
+        for d in candidates(hostname, reader, inp.domains)
+        if is_placeholder(d) and same_name(hostname, d.name, inp.domains)
+    }
+    found.update((d.id, d) for d in reader.devices(chassis_serial=serial) if is_placeholder(d))
+    return tuple(sorted(found.values(), key=lambda d: d.id))
+
+
+def _type_name(d: DeviceRecord) -> str:
+    return repr(d.device_type) if d.device_type else "no type"
+
+
+def check_adoption(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
+    """Whether this device can take over its placeholder (D41 b2)."""
+    if not inp.placeholders:
+        return
+    where = ", ".join(f"#{d.id} {d.name!r} in site {d.site!r}" for d in inp.placeholders)
+    gone = "delete it in NetBox; its cables come back as its neighbours are ingested"
+    if len(inp.placeholders) > 1:
+        report.errors.append(
+            f"NetBox has {len(inp.placeholders)} placeholders for this device ({where}); "
+            "keep the one to adopt and delete the others"
+        )
+        return
+    ph = inp.placeholders[0]
+    real = [
+        d for d in reader.devices(chassis_serial=inp.facts.serial_number) if not is_placeholder(d)
+    ]
+    if real:
+        report.errors.append(
+            f"placeholder {where} duplicates this device, already #{real[0].id} "
+            f"{real[0].name!r}: {gone}"
+        )
+        return
+    if inp.device_type is None:
+        return  # the device check reports the missing type
+    if inp.adopting is None:
+        report.errors.append(
+            f"placeholder {where} has type {_type_name(ph)}, this device is "
+            f"{inp.device_type.model!r}; NetBox wouldn't create its interfaces on a type "
+            f"change (D29): {gone}"
+        )
+        return
+    changes = []
+    if ph.name != inp.facts.hostname:
+        changes.append(f"renamed to {inp.facts.hostname!r}")
+    if ph.site != inp.device_file.site:
+        changes.append(f"moved to site {inp.device_file.site!r}")
+    report.updates.append(
+        f"adopting placeholder {where}"
+        + (f": {', '.join(changes)}" if changes else "")
+        + "; its cables are kept (D41)"
+    )
+
+
+def build_adoption(inp: IngestInput) -> list[Any]:
+    ph = inp.adopting
+    if ph is None:
+        return []
+    return [
+        Entity(
+            device=Device(
+                name=ph.name,
+                site=Site(name=ph.site),
+                # Sent empty to clear it: no longer a placeholder.
+                description="",
+                custom_fields={
+                    CHASSIS_SERIAL_FIELD: CustomFieldValue(text=inp.facts.serial_number)
+                },
             )
+        )
+    ]
+
+
+def verify_adoption(
+    inp: IngestInput,
+    reader: NetBoxReader,
+    *,
+    timeout: float = 60.0,
+    interval: float = 3.0,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> list[str]:
+    ph = inp.adopting
+    if ph is None:
+        return []
+    serial = inp.facts.serial_number
+
+    def compare() -> list[str]:
+        found = reader.devices(chassis_serial=serial)
+        if [d.id for d in found] != [ph.id]:
+            return [f"placeholder #{ph.id} {ph.name!r} doesn't have chassis serial {serial!r}"]
+        if found[0].description:
+            return [f"placeholder #{ph.id} {ph.name!r} still has its description"]
+        return []
+
+    return poll(compare, timeout, interval, sleep, clock)
 
 
 # -- writing -------------------------------------------------------------------

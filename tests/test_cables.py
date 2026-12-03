@@ -449,14 +449,109 @@ def test_devices_of_this_run_get_no_placeholder() -> None:
     assert p.in_run == ["acc-9.company.com (Ethernet1/1)"]
 
 
-def test_onboarding_a_device_with_a_placeholder_is_an_error_for_now() -> None:
-    ph = replace(far(300, "sw1"), status="planned", description="placeholder: seen by x y via CDP")
-    r = reader(others=[ph])
+# -- adopting a placeholder (D41 b2) --------------------------------------------
+
+
+def placeholder(device_id: int, name: str, type_id: int = 50, **kw: Any) -> DeviceRecord:
+    values: dict[str, Any] = {
+        "id": device_id,
+        "name": name,
+        "chassis_serial": f"placeholder:{name}",
+        "site": "SFO-DC01",
+        "status": "planned",
+        "description": "placeholder: seen by sw9 Ethernet1/1 via CDP",
+        "device_type_id": type_id,
+        "device_type": "Nexus 93180YC-EX" if type_id == 50 else "Placeholder",
+    }
+    values.update(kw)
+    return record(**values)
+
+
+def adopt(*placeholders: DeviceRecord, **kw: Any) -> tuple[IngestInput, FakeNetBox]:
+    r = netbox(devices=list(placeholders), **kw)
+    inp = ingest.resolve(device_file(), snapshot(), r, domains=("example.net",))
+    return inp, r
+
+
+def adoption_report(inp: IngestInput, r: FakeNetBox) -> CheckReport:
     report = CheckReport()
-    cables.check_placeholders(resolved(snapshot(), r), r, report)
-    assert report.errors[0].startswith(
-        "NetBox has placeholder #300 'sw1' in site 'NYC-DC01' for this device"
-    )
+    cables.check_adoption(inp, r, report)
+    return report
+
+
+def test_a_placeholder_of_the_devices_type_is_adopted() -> None:
+    inp, r = adopt(placeholder(300, "sw1"))
+    assert inp.adopting is not None
+    assert inp.adopting.id == 300
+    report = adoption_report(inp, r)
+    assert report.ok
+    assert report.updates == [
+        "adopting placeholder #300 'sw1' in site 'SFO-DC01': renamed to 'sw1.example.net', "
+        "moved to site 'NYC-DC01'; its cables are kept (D41)"
+    ]
+    [entity] = cables.build_adoption(inp)
+    d = entity.device
+    assert (d.name, d.site.name) == ("sw1", "SFO-DC01")  # found by its own name and site
+    assert d.custom_fields["chassis_serial"].text == "FDO12345678"
+    assert d.HasField("description")
+    assert d.description == ""
+
+
+def test_the_device_check_takes_the_placeholder_as_the_device() -> None:
+    from netboxsync import devices
+
+    inp, r = adopt(placeholder(300, "sw1"))
+    report = CheckReport()
+    devices.check(inp, r, report)
+    assert report.ok, report.errors
+    assert not any("will be created" in c or "device 'sw1" in c for c in report.creates)
+
+
+def test_its_ports_are_the_devices_own() -> None:
+    ports = {300: [InterfaceRecord(3000, "Ethernet1/49", "other", True, None, "", None)]}
+    inp, _ = adopt(placeholder(300, "sw1"), interfaces=ports)
+    assert inp.interface_view is not None
+    assert "Ethernet1/49" in inp.interface_view.current
+
+
+def test_an_advertised_serial_finds_the_placeholder_whatever_its_name() -> None:
+    inp, _ = adopt(placeholder(300, "N9K-OLD", chassis_serial="FDO12345678"))
+    assert inp.adopting is not None
+    assert inp.adopting.id == 300
+
+
+def test_a_generic_placeholder_must_be_deleted_first() -> None:
+    inp, r = adopt(placeholder(300, "sw1", type_id=90))
+    assert inp.adopting is None
+    assert cables.build_adoption(inp) == []
+    [error] = adoption_report(inp, r).errors
+    assert "has type 'Placeholder', this device is 'Nexus 93180YC-EX'" in error
+    assert "delete it in NetBox" in error
+
+
+def test_two_placeholders_are_an_error() -> None:
+    inp, r = adopt(placeholder(300, "sw1"), placeholder(301, "SW1.example.net"))
+    assert "NetBox has 2 placeholders for this device" in adoption_report(inp, r).errors[0]
+
+
+def test_a_placeholder_next_to_the_device_itself_is_a_duplicate() -> None:
+    inp, r = adopt(placeholder(300, "sw1", device_type_id=50), record(id=100))
+    assert "duplicates this device, already #100" in adoption_report(inp, r).errors[0]
+
+
+def test_no_placeholder_nothing_to_do() -> None:
+    inp, r = adopt()
+    assert (inp.placeholders, cables.build_adoption(inp)) == ((), [])
+    assert adoption_report(inp, r).updates == []
+
+
+def test_verify_adoption() -> None:
+    inp, r = adopt(placeholder(300, "sw1"))
+    assert cables.verify_adoption(inp, r, timeout=0) == [
+        "placeholder #300 'sw1' doesn't have chassis serial 'FDO12345678'"
+    ]
+    r.device_list[0] = replace(r.device_list[0], chassis_serial="FDO12345678", description="")
+    assert cables.verify_adoption(inp, r, timeout=0) == []
 
 
 def test_role_from_capabilities() -> None:

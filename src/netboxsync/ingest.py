@@ -95,6 +95,10 @@ def _verify_primary(inp: IngestInput, reader: NetBoxReader, timeout: float) -> l
     return addresses.verify_primary(inp, reader, timeout=timeout)
 
 
+def _verify_adoption(inp: IngestInput, reader: NetBoxReader, timeout: float) -> list[str]:
+    return cables.verify_adoption(inp, reader, timeout=timeout)
+
+
 def _verify_placeholders(inp: IngestInput, reader: NetBoxReader, timeout: float) -> list[str]:
     return cables.verify_placeholders(inp, reader, timeout=timeout)
 
@@ -113,6 +117,9 @@ def _checked_with_addresses(inp: IngestInput, reader: NetBoxReader, report: Chec
 
 #: In ingest order: later slices refer to objects earlier ones created.
 SLICES: list[Slice] = [
+    # A placeholder for this device gets its chassis serial first, so the
+    # devices slice finds it by that and takes it over (D41 b2).
+    Slice("adopt placeholder", cables.build_adoption, cables.check_adoption, _verify_adoption),
     Slice("devices", devices.build, devices.check, _verify_device),
     Slice("interfaces", interfaces.build, interfaces.check, _verify_interfaces),
     Slice("MAC addresses", macs.build, macs.check, _verify_macs),
@@ -137,7 +144,7 @@ SLICES: list[Slice] = [
     Slice(
         "placeholders",
         cables.build_placeholders,
-        cables.check_placeholders,
+        cables.checked_with_cables,
         _verify_placeholders,
     ),
     Slice(
@@ -183,7 +190,11 @@ def resolve(
     device_type = found[0] if len(found) == 1 else None
 
     templates = reader.interface_templates(device_type.id) if device_type is not None else {}
+    placeholders = cables.own_placeholders(inp, reader)
+    adopting = replace(inp, device_type=device_type, placeholders=placeholders).adopting
     device = reader.devices(chassis_serial=inp.facts.serial_number)
+    if not device and adopting is not None:
+        device = [adopting]  # its interfaces become this device's (D41 b2)
     present = reader.interfaces(device[0].id) if len(device) == 1 else []
     current = {i.name: i.type for i in present}
     current_lags = {i.name: i.lag for i in present if i.lag}
@@ -222,6 +233,7 @@ def resolve(
         location_path=devices.location_path(device_file, reader),
         domains=domains,
         in_run=in_run,
+        placeholders=placeholders,
     )
     neighbours, placeholder_types = cables.resolve(resolved, reader)
     return replace(resolved, neighbours=neighbours, neighbour_types=placeholder_types)

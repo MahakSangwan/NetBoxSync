@@ -244,6 +244,14 @@ def _identify(
     named = by_name[0] if by_name else None
     serialed = by_serial[0] if by_serial else None
 
+    adopting = inp.adopting
+    if (
+        adopting is not None
+        and (named is None or named.id == adopting.id)
+        and (serialed is None or serialed.id == adopting.id)
+    ):
+        return adopting  # reported by the adoption check (D41 b2)
+
     if named is not None and serialed is not None and named.id != serialed.id:
         report.errors.append(
             f"device {hostname!r} exists as {_describe(named)}, but chassis serial {serial!r} "
