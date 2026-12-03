@@ -466,6 +466,25 @@ def test_role_from_capabilities() -> None:
     assert cables.role_of(("repeater",)) == "unknown"
 
 
+def test_lldp_codes_printed_together_are_split() -> None:
+    # netsdk splits LLDP codes only at commas: "BR" comes as one "br".
+    assert cables.capabilities(("br",)) == ("bridge", "router")
+    assert cables.capabilities(("BR", "router")) == ("bridge", "router")
+    assert cables.capabilities(("station", "other")) == ("other", "station")
+    assert cables.role_of(cables.capabilities(("br",))) == "switch"
+
+
+def test_capabilities_merge_cdp_and_lldp() -> None:
+    inp = resolved(
+        snap(
+            nb("Ethernet1/1", "acc-9", "Gi1/0/48", capabilities=("router",)),
+            nb("Ethernet1/1", "acc-9", "Gi1/0/48", protocol="lldp", capabilities=("br",)),
+        ),
+        reader(),
+    )
+    assert placeholders_of(inp)["acc-9"].role == "switch"
+
+
 def test_part_numbers_from_cdp_platforms() -> None:
     assert cables.part_number("cisco WS-C3850-24T") == "WS-C3850-24T"
     assert cables.part_number("N9K-C93180YC-EX") == "N9K-C93180YC-EX"

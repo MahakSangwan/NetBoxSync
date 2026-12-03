@@ -222,7 +222,7 @@ def neighbours(inp: IngestInput) -> tuple[list[Neighbour], list[str], list[str]]
                 first.protocol,
                 display=clean_name(first.remote_name),
                 platform=next((r.remote_platform for r in cdp if r.remote_platform), None),
-                capabilities=tuple(sorted({c for r in records for c in r.capabilities})),
+                capabilities=capabilities(tuple(c for r in records for c in r.capabilities)),
                 serial=serial.group(1) if serial else None,
                 port_description=next(
                     (r.remote_port_description for r in records if r.remote_port_description),
@@ -255,6 +255,36 @@ def neighbour_models(snapshot: Snapshot) -> set[str]:
         for n in snapshot.get("neighbors")
         if n.protocol == "cdp" and (part := part_number(n.remote_platform))
     }
+
+
+#: The LLDP capability legend (IOS and NX-OS print the same one).
+_LLDP_CODES = {
+    "r": "router",
+    "b": "bridge",
+    "t": "telephone",
+    "c": "docsis-cable-device",
+    "w": "wlan-access-point",
+    "p": "repeater",
+    "s": "station",
+    "o": "other",
+}
+_CODE_RUN = re.compile(r"^[rbtcwpso]{2,}$")
+
+
+def capabilities(raw: tuple[str, ...]) -> tuple[str, ...]:
+    """Capabilities, with LLDP codes printed together split up: "br" -> bridge, router.
+
+    netsdk 0.1.0 splits LLDP codes only at commas, so a device printing "BR"
+    gives one unknown "br" (and netsdk warns about it). No capability word is
+    made only of code letters, so a run of them can only be codes.
+    """
+    found: list[str] = []
+    for cap in raw:
+        if _CODE_RUN.match(cap.lower()):
+            found.extend(_LLDP_CODES[c] for c in cap.lower())
+        else:
+            found.append(cap)
+    return tuple(sorted(set(found)))
 
 
 def role_of(capabilities: tuple[str, ...]) -> str:
