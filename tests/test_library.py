@@ -176,6 +176,32 @@ def test_local_types_win(tmp_path: Path) -> None:
     assert github.requests == []  # the library wasn't needed
 
 
+def test_a_local_file_named_by_the_pid_is_found(tmp_path: Path) -> None:
+    # Cisco/WS-C3750-24TS-S.yaml whose part_number field says something else.
+    local = tmp_path / "local" / "Cisco"
+    local.mkdir(parents=True)
+    text = NEXUS_YAML.replace("N9K-C93180YC-EX", "WS-C3750-24TS")
+    (local / "WS-C3750-24TS-S.yaml").write_text(text)
+    source = TypeSource(library(tmp_path, FakeGitHub(FILES), SHA), load_local_types(local))
+    found = source.find("Cisco", "WS-C3750-24TS-S")
+    assert found.source == str(local / "WS-C3750-24TS-S.yaml")
+    assert found.part_number == "WS-C3750-24TS-S"  # as the device reports it
+    assert found.note is not None
+    assert "found by file name" in found.note
+
+
+def test_a_local_file_of_another_manufacturer_is_pointed_out(tmp_path: Path) -> None:
+    local = tmp_path / "local"
+    local.mkdir()
+    text = NEXUS_YAML.replace("N9K-C93180YC-EX", "WS-C3750-24TS-S").replace(
+        "manufacturer: Cisco", "manufacturer: cisco"
+    )
+    (local / "WS-C3750-24TS-S.yaml").write_text(text)
+    source = TypeSource(library(tmp_path, FakeGitHub(FILES), SHA), load_local_types(local))
+    with pytest.raises(LibraryError, match="its manufacturer is 'cisco', not 'Cisco'"):
+        source.find("Cisco", "WS-C3750-24TS-S")
+
+
 def test_part_number_in_two_files_is_an_error(tmp_path: Path) -> None:
     files = {**FILES, "copy.yaml": ROUTER_YAML}
     with pytest.raises(LibraryError, match="several files"):

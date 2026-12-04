@@ -14,8 +14,9 @@ N2K-C2348TQ-10GE.yaml has part_number N2K-C2348TQ while the FEX reports
 N2K-C2348TQ-10GE. NetBox then holds the PID the device reports, so the
 part-number lookup in `check` and `ingest` stays exact.
 
-Local files (`--local-types`) use the library's format and take precedence,
-for models the library lacks or gets wrong.
+Local files (`--local-types`, default ./device-types) use the library's
+format and take precedence, for models the library lacks or gets wrong; they
+are found the same ways, by part number, then file name, then model.
 """
 
 import difflib
@@ -266,6 +267,8 @@ class TypeSource:
                 )
             return matches[0] if matches else None
 
+        # Part number first, local files before the library's; then a file
+        # name or model that is the PID, local files first again.
         found = one(self.local, lambda d: d.part_number == part_number, "part number")
         if found is not None:
             return found
@@ -273,11 +276,13 @@ class TypeSource:
         found = one(library, lambda d: d.part_number == part_number, "part number")
         if found is not None:
             return found
-        for by, matches_ in (
-            ("file name", lambda d: d.stem == part_number),
-            ("model", lambda d: d.model == part_number),
+        for pool, by, matches_ in (
+            (self.local, "file name", lambda d: d.stem == part_number),
+            (self.local, "model", lambda d: d.model == part_number),
+            (library, "file name", lambda d: d.stem == part_number),
+            (library, "model", lambda d: d.model == part_number),
         ):
-            found = one(library, matches_, by)
+            found = one(pool, matches_, by)
             if found is not None:
                 return TypeDefinition(
                     found.source,
@@ -299,7 +304,14 @@ class TypeSource:
             f"{manufacturer} {part_number!r} (as the device reports it) isn't in {where}: "
             "no file has it as part_number, file name or model"
         )
-        candidates = {d.part_number: d for d in library if d.part_number}
+        others = [d for d in self.local if d.manufacturer != manufacturer]
+        if any(part_number in (d.part_number, d.stem, d.model) for d in others):
+            wrong = next(d for d in others if part_number in (d.part_number, d.stem, d.model))
+            message += (
+                f" ({wrong.source} has it, but its manufacturer is {wrong.manufacturer!r}, "
+                f"not {manufacturer!r})"
+            )
+        candidates = {d.part_number: d for d in [*self.local, *library] if d.part_number}
         close = difflib.get_close_matches(part_number, list(candidates), n=3, cutoff=0.8)
         if close:
             message += (
