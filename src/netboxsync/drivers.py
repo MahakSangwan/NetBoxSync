@@ -17,6 +17,7 @@ from netsdk.cisco.ios import (
     IOSFacts,
     IOSInterface,
     IOSNeighbor,
+    IOSStackMember,
     IOSSwitchport,
     IOSVTPStatus,
 )
@@ -52,6 +53,7 @@ DRIVERS: Mapping[str, Driver] = {
         os_family="IOS",  # IOS-XE too: same driver (D17)
         getters={
             "facts": IOSFacts,
+            "stack_members": list[IOSStackMember],
             "interfaces": list[IOSInterface],
             "ip_addresses": list[IPAddress],
             "vlans": list[IOSVLAN],
