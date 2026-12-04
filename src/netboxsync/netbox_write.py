@@ -5,6 +5,8 @@
 - Shared addresses (D33): Diode keeps one IP address per host address and
   VRF, so a second device's copy would move the first device's.
 - Cables that CDP/LLDP contradict (D41): Diode can't delete.
+- A stack's virtual chassis master (D44): Diode matches a chassis by its
+  master, so a new master after a failover would make it a second chassis.
 
 All use NETBOX_WRITE_TOKEN. Everything else goes through Diode.
 """
@@ -65,7 +67,13 @@ class CableWriter(Protocol):
         ...
 
 
-class SliceWriter(AddressWriter, CableWriter, Protocol):
+class StackWriter(Protocol):
+    def set_master(self, chassis_id: int, device_id: int) -> None:
+        """Make a member device its virtual chassis's master (D44)."""
+        ...
+
+
+class SliceWriter(AddressWriter, CableWriter, StackWriter, Protocol):
     """What the slices that write through the NetBox API need."""
 
 
@@ -137,6 +145,14 @@ class PynetboxWriter:
         self._call(
             f"updating IP address #{address_id}",
             lambda: self._api.ipam.ip_addresses.update([{"id": address_id, **fields}]),
+        )
+
+    def set_master(self, chassis_id: int, device_id: int) -> None:
+        self._call(
+            f"setting virtual chassis #{chassis_id}'s master",
+            lambda: self._api.dcim.virtual_chassis.update(
+                [{"id": chassis_id, "master": device_id}]
+            ),
         )
 
     def delete_cable(self, cable_id: int) -> None:

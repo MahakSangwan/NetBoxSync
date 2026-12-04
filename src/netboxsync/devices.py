@@ -40,6 +40,7 @@ from netboxlabs.diode.sdk.ingester import (
     Platform,
     Rack,
     Site,
+    VirtualChassis,
 )
 
 from netboxsync.config import Creatable, DeviceFile
@@ -130,7 +131,7 @@ def build(inp: IngestInput) -> list[Any]:
     location = _location(inp)
     device = Device(
         name=facts.hostname,
-        serial=facts.serial_number,
+        serial=inp.serial,
         status=df.status.value,
         site=Site(name=df.site, region=df.region),
         location=location,
@@ -151,10 +152,25 @@ def build(inp: IngestInput) -> list[Any]:
             manufacturer=manufacturer,
             parent=Platform(name=platform_family(inp), manufacturer=manufacturer),
         ),
-        custom_fields={CHASSIS_SERIAL_FIELD: CustomFieldValue(text=facts.serial_number)},
+        custom_fields={CHASSIS_SERIAL_FIELD: CustomFieldValue(text=inp.serial)},
         tags=[TAG],
+        **stack_fields(inp, inp.stack[0]) if inp.stack else {},
     )
     return [Entity(device=device)]
+
+
+def stack_fields(inp: IngestInput, member: Any) -> dict[str, Any]:
+    """A stack member's virtual chassis, by name only, and position (D44).
+
+    The chassis is never sent with its master: Diode matches a chassis by its
+    master, so a new master after a failover would make a second one. The
+    master is set through the NetBox API afterwards.
+    """
+    return {
+        "virtual_chassis": VirtualChassis(name=inp.facts.hostname),
+        "vc_position": member.number,
+        "vc_priority": member.priority,
+    }
 
 
 # -- checking --------------------------------------------------------------
@@ -247,7 +263,7 @@ def _identify(
     inp: IngestInput, reader: NetBoxReader, site: Any, report: CheckReport
 ) -> DeviceRecord | None:
     """The existing device this one will update, or None if it will be created."""
-    hostname, serial = inp.facts.hostname, inp.facts.serial_number
+    hostname, serial = inp.facts.hostname, inp.serial
     by_name = reader.devices(name=hostname, site_id=site.id) if site is not None else []
     by_serial = reader.devices(chassis_serial=serial)
 
@@ -337,14 +353,34 @@ def _check_rack_space(
     df = inp.device_file
     if df.rack is None or df.position is None or site is None:
         return
-    rack = _existing(reader, Creatable.RACK, df.rack, site.id)
-    ours = _our_size(inp)
-    _check_fits(df.rack, df.position, ours.u_height, rack, report)
-    if rack is None or df.face is None:
+    exclude = {current.id} if current is not None else set()
+    check_space(reader, site.id, df.rack, df.position, df.face, _our_size(inp), exclude, report)
+
+
+def size_of_type(t: DeviceTypeRecord | None) -> _Size:
+    return _Size(t.u_height, t.is_full_depth) if t else _Size(DEFAULT_U_HEIGHT, DEFAULT_FULL_DEPTH)
+
+
+def check_space(
+    reader: NetBoxReader,
+    site_id: int,
+    rack_name: str,
+    position: float,
+    face: str | None,
+    ours: _Size,
+    exclude: set[int],
+    report: CheckReport,
+    who: str = "",
+) -> None:
+    """The device fits inside the rack (D39) and its units are free: devices
+    with ids in `exclude` (itself, its stack) aren't in the way."""
+    rack = _existing(reader, Creatable.RACK, rack_name, site_id)
+    _check_fits(rack_name, position, ours.u_height, rack, report, who)
+    if rack is None or face is None:
         return  # a new rack is empty
     if ours.u_height == 0:
         return
-    our_units = (df.position, df.position + ours.u_height)
+    our_units = (position, position + ours.u_height)
 
     types: dict[int, DeviceTypeRecord | None] = {}
 
@@ -358,7 +394,7 @@ def _check_rack_space(
         return _Size(t.u_height, t.is_full_depth) if t else _Size(DEFAULT_U_HEIGHT, True)
 
     for other in reader.devices(rack_id=rack.id):
-        if current is not None and other.id == current.id:
+        if other.id in exclude:
             continue
         if other.position is None:
             continue
@@ -367,16 +403,21 @@ def _check_rack_space(
             continue
         their_units = (other.position, other.position + theirs.u_height)
         overlaps = our_units[0] < their_units[1] and their_units[0] < our_units[1]
-        same_side = ours.is_full_depth or theirs.is_full_depth or other.face == df.face
+        same_side = ours.is_full_depth or theirs.is_full_depth or other.face == face
         if overlaps and same_side:
             report.errors.append(
-                f"rack {df.rack!r} {_units(df.position, ours.u_height, df.face)} overlaps "
+                f"{who}rack {rack_name!r} {_units(position, ours.u_height, face)} overlaps "
                 f"{_describe(other)} at {_units(other.position, theirs.u_height, other.face)}"
             )
 
 
 def _check_fits(
-    name: str, position: float, u_height: float, rack: Ref | None, report: CheckReport
+    name: str,
+    position: float,
+    u_height: float,
+    rack: Ref | None,
+    report: CheckReport,
+    who: str = "",
 ) -> None:
     """The device must fit inside the rack's units, or NetBox refuses it.
 
@@ -392,7 +433,8 @@ def _check_fits(
     highest = top - max(u_height, 1)
     which = f"rack {name!r}" if rack is not None else f"new rack {name!r} (NetBox's default)"
     report.errors.append(
-        f"position U{position:g} is outside {which}: it has {height}U, U{start}-U{top - 1}, "
+        f"{who}position U{position:g} is outside {which}: it has {height}U, "
+        f"U{start}-U{top - 1}, "
         f"so {size} can go at U{start}-U{highest:g}"
     )
 
@@ -413,8 +455,8 @@ def expected(inp: IngestInput) -> dict[str, Any]:
     df, facts = inp.device_file, inp.facts
     fields: dict[str, Any] = {
         "name": facts.hostname,
-        "serial": facts.serial_number,
-        "chassis_serial": facts.serial_number,
+        "serial": inp.serial,
+        "chassis_serial": inp.serial,
         "status": df.status.value,
         "site": df.site,
         "location": df.location,
@@ -425,6 +467,9 @@ def expected(inp: IngestInput) -> dict[str, Any]:
         "device_type": inp.device_type.model if inp.device_type else None,
         "platform": platform_name(inp),
     }
+    if inp.stack:
+        fields["virtual_chassis"] = facts.hostname
+        fields["vc_position"] = inp.stack[0].number
     return {k: v for k, v in fields.items() if v is not None}
 
 
@@ -452,7 +497,7 @@ def verify(
     want = expected(inp)
     deadline = clock() + timeout
     while True:
-        result = _compare(want, reader.devices(chassis_serial=inp.facts.serial_number))
+        result = _compare(want, reader.devices(chassis_serial=inp.serial))
         if result.ok or clock() >= deadline:
             return result
         log.debug("device not applied yet: %s", result.differences or "not found")

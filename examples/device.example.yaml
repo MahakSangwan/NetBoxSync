@@ -20,3 +20,14 @@ management_interface: mgmt0         # optional; needed when there's no mgmt0 (D6
 # Reference objects this run may create if NetBox doesn't have them (D4):
 # region, site, location, rack, role. Anything else missing is an error.
 create: []
+
+# An IOS switch stack (D44): where its other switches sit, by switch number.
+# The lowest-numbered switch takes rack/position/face above. Each entry is
+# optional; with only a position, the switch is in that rack, on that face.
+# stack:
+#   2:
+#     position: 29
+#   3:
+#     rack: A-13
+#     position: 30
+#     face: front

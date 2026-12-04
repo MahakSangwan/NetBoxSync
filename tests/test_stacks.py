@@ -88,7 +88,9 @@ def test_the_model_is_the_full_product_id() -> None:
         InventoryItem(name="GigabitEthernet1/0/25", part_id="GLC-T", serial_number="X1"),
     ]
     # show version's `cisco WS-C3750-24TS (...)` line leaves off "-S".
-    assert model_of(cast(Any, Snap(facts=facts(), stack_members=stack))) == "WS-C3750-24TS-S"
+    # A stack's device is its lowest-numbered switch, whoever is master (D44).
+    assert model_of(cast(Any, Snap(facts=facts(), stack_members=stack))) == "WS-C3750-48TS-S"
+    assert model_of(cast(Any, Snap(facts=facts(), stack_members=stack[1:]))) == ("WS-C3750-24TS-S")
     assert model_of(cast(Any, Snap(facts=facts(), inventory=inventory))) == "WS-C3750-24TS-S"
     assert model_of(cast(Any, Snap(facts=facts()))) == "WS-C3750-24TS"
     # An inventory item with another serial isn't the chassis.

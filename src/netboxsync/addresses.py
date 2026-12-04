@@ -84,6 +84,8 @@ def plan(inp: IngestInput) -> list[PlannedAddress]:
     for a in inp.snapshot.get("ip_addresses"):
         if a.address.version == 6 and a.address.ip.is_link_local:
             continue
+        if inp.owner(a.interface) is not None:
+            continue  # another stack member's port: D44 slice 3
         planned.append(
             PlannedAddress(
                 address=str(a.address),
@@ -191,7 +193,7 @@ def _host(r: IPAddressRecord) -> str:
 
 
 def _device_id(inp: IngestInput, reader: NetBoxReader) -> int | None:
-    found = reader.devices(chassis_serial=inp.facts.serial_number)
+    found = reader.devices(chassis_serial=inp.serial)
     return found[0].id if len(found) == 1 else None
 
 
@@ -225,7 +227,7 @@ def write_shared(
         return []
     device_id = _device_id(inp, reader)
     if device_id is None:
-        raise NetBoxError(f"device with chassis serial {inp.facts.serial_number!r} not found")
+        raise NetBoxError(f"device with chassis serial {inp.serial!r} not found")
     interface_ids = {i.name: i.id for i in reader.interfaces(device_id)}
     have = {(_host(r), r.vrf): r for r in reader.ip_addresses(device_id=device_id)}
     client = writer() if writer is not None else None
@@ -481,9 +483,9 @@ def verify(
         return []
 
     def compare() -> list[str]:
-        device = reader.devices(chassis_serial=inp.facts.serial_number)
+        device = reader.devices(chassis_serial=inp.serial)
         if len(device) != 1:
-            return [f"device with chassis serial {inp.facts.serial_number!r} not found"]
+            return [f"device with chassis serial {inp.serial!r} not found"]
         have = {(_host(r), r.vrf): r for r in reader.ip_addresses(device_id=device[0].id)}
         problems = []
         for a in planned:
@@ -516,9 +518,9 @@ def verify_primary(
         return []
 
     def compare() -> list[str]:
-        device = reader.devices(chassis_serial=inp.facts.serial_number)
+        device = reader.devices(chassis_serial=inp.serial)
         if len(device) != 1:
-            return [f"device with chassis serial {inp.facts.serial_number!r} not found"]
+            return [f"device with chassis serial {inp.serial!r} not found"]
         problems = []
         for field, want in (("primary_ip4", p.ip4), ("primary_ip6", p.ip6)):
             have = getattr(device[0], field)

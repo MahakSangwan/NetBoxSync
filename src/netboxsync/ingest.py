@@ -17,7 +17,7 @@ from typing import Any
 from netboxsync import addresses, cables, devices, interfaces, macs, stacks, vlans
 from netboxsync.config import DeviceFile
 from netboxsync.inputs import FEXType, IngestInput, InterfaceView
-from netboxsync.netbox import CheckReport, NetBoxReader
+from netboxsync.netbox import CheckReport, DeviceTypeRecord, NetBoxReader
 from netboxsync.netbox_write import SliceWriter
 from netboxsync.snapshot import GetterStatus, Snapshot
 
@@ -40,7 +40,7 @@ class Slice:
 def _verify_device(inp: IngestInput, reader: NetBoxReader, timeout: float) -> list[str]:
     result = devices.verify(inp, reader, timeout=timeout)
     if result.device is None:
-        return [f"NetBox has no device with chassis serial {inp.facts.serial_number!r}"]
+        return [f"NetBox has no device with chassis serial {inp.serial!r}"]
     return [
         f"device #{result.device.id} {key} is {have!r}, expected {want!r}"
         for key, (want, have) in result.differences.items()
@@ -95,6 +95,10 @@ def _verify_primary(inp: IngestInput, reader: NetBoxReader, timeout: float) -> l
     return addresses.verify_primary(inp, reader, timeout=timeout)
 
 
+def _verify_members(inp: IngestInput, reader: NetBoxReader, timeout: float) -> list[str]:
+    return stacks.verify_members(inp, reader, timeout=timeout)
+
+
 def _verify_adoption(inp: IngestInput, reader: NetBoxReader, timeout: float) -> list[str]:
     return cables.verify_adoption(inp, reader, timeout=timeout)
 
@@ -120,7 +124,18 @@ SLICES: list[Slice] = [
     # A placeholder for this device gets its chassis serial first, so the
     # devices slice finds it by that and takes it over (D41 b2).
     Slice("adopt placeholder", cables.build_adoption, cables.check_adoption, _verify_adoption),
+    # A stack's other members first: one renamed away from the hostname gives
+    # the name up before the devices slice sends it (D44).
+    Slice("stack members", stacks.build_members, stacks.check_members, _verify_members),
     Slice("devices", devices.build, devices.check, _verify_device),
+    # Diode would split the chassis on a new master: the NetBox API sets it (D44).
+    Slice(
+        "stack master",
+        stacks.nothing,
+        stacks.checked_with_members,
+        stacks.verify_master,
+        write=stacks.set_master,
+    ),
     Slice("interfaces", interfaces.build, interfaces.check, _verify_interfaces),
     Slice("MAC addresses", macs.build, macs.check, _verify_macs),
     # NetBox only takes a primary MAC already assigned to the interface.
@@ -171,6 +186,29 @@ def check_snapshot(inp: IngestInput, reader: NetBoxReader, report: CheckReport) 
         s.check(inp, reader, report)
 
 
+def _member_types(
+    inp: IngestInput, reader: NetBoxReader
+) -> tuple[dict[int, DeviceTypeRecord | None], frozenset[int]]:
+    """Each stack member's type by switch number, and which of those types still
+    name their ports "1/..." rather than "{vc_position:1}/..." (D44)."""
+    by_model: dict[str, DeviceTypeRecord | None] = {}
+    unrenamed: set[int] = set()
+    for member in inp.stack:
+        if member.model in by_model:
+            continue
+        found = [
+            t
+            for t in reader.device_types(part_number=member.model)
+            if t.manufacturer == inp.facts.vendor and t.part_number == member.model
+        ]
+        by_model[member.model] = found[0] if len(found) == 1 else None
+        if len(found) == 1:
+            names = reader.interface_templates(found[0].id)
+            if any(stacks.template_name(n) != n for n in names):
+                unrenamed.add(found[0].id)
+    return {m.number: by_model[m.model] for m in inp.stack}, frozenset(unrenamed)
+
+
 def resolve(
     device_file: DeviceFile,
     snapshot: Snapshot,
@@ -195,9 +233,10 @@ def resolve(
         if device_type is not None
         else {}
     )
+    member_types, unrenamed = _member_types(inp, reader)
     placeholders = cables.own_placeholders(inp, reader)
     adopting = replace(inp, device_type=device_type, placeholders=placeholders).adopting
-    device = reader.devices(chassis_serial=inp.facts.serial_number)
+    device = reader.devices(chassis_serial=inp.serial)
     if not device and adopting is not None:
         device = [adopting]  # its interfaces become this device's (D41 b2)
     present = reader.interfaces(device[0].id) if len(device) == 1 else []
@@ -239,6 +278,8 @@ def resolve(
         domains=domains,
         in_run=in_run,
         placeholders=placeholders,
+        member_types=member_types,
+        unrenamed_types=unrenamed,
     )
     neighbours, placeholder_types = cables.resolve(resolved, reader)
     return replace(resolved, neighbours=neighbours, neighbour_types=placeholder_types)

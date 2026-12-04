@@ -24,7 +24,7 @@ from netboxsync.device_types import import_types
 from netboxsync.diode import DryRunIngester, IngestError, connect, new_run_id, send
 from netboxsync.drivers import DRIVERS
 from netboxsync.ingest import check_snapshot, resolve
-from netboxsync.inputs import IngestInput, model_of
+from netboxsync.inputs import IngestInput, model_of, stack_members
 from netboxsync.library import Library, LibraryError, TypeSource, load_local_types
 from netboxsync.netbox import (
     CheckReport,
@@ -370,6 +370,11 @@ def wanted_types(snapshots: Mapping[str, Snapshot]) -> dict[tuple[str, str], lis
         model = model_of(snapshot)
         log.info("%s: %s %s", label, facts.vendor, model)
         wanted.setdefault((facts.vendor, model), []).append(label)
+        for member in stack_members(snapshot)[1:]:
+            # Every member's own type (D44).
+            wanted.setdefault((facts.vendor, member.model), []).append(
+                f"{label} switch {member.number}"
+            )
         if snapshot.status("fexes") is GetterStatus.OK:
             for fex in snapshot.get("fexes"):
                 if fex.model:

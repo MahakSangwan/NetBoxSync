@@ -137,7 +137,12 @@ def plan(inp: IngestInput) -> list[Planned]:
     view = inp.interface_view
     templates = view.templates if view else {}
     fex_ports = {name: t for fex in (view.fexes if view else ()) for name, t in fex.ports.items()}
-    reported = [i for i in inp.snapshot.get("interfaces") if not _SKIPPED.match(i.name)]
+    reported = [
+        i
+        for i in inp.snapshot.get("interfaces")
+        # Other stack members' ports wait for D44 slice 3.
+        if not _SKIPPED.match(i.name) and inp.owner(i.name) is None
+    ]
     members = lag_members(inp)
     in_netbox = view.current_lags if view and lags_collected(inp) else {}
     modes = port_modes(inp)
@@ -236,6 +241,12 @@ def check(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
         return
     _check_port_mode_field(reader, report)
     planned = plan(inp)
+    held = sorted(i.name for i in inp.snapshot.get("interfaces") if inp.owner(i.name) is not None)
+    if held:
+        report.warnings.append(
+            f"{len(held)} port(s) of other stack members aren't sent yet, nor their addresses "
+            f"(D44 slice 3): {_names(held)}"
+        )
     type_name = inp.device_type.model if inp.device_type else "its device type"
 
     for fex in view.fexes:
@@ -389,9 +400,9 @@ def verify(
         return []
     deadline = clock() + timeout
     while True:
-        found = reader.devices(chassis_serial=inp.facts.serial_number)
+        found = reader.devices(chassis_serial=inp.serial)
         if len(found) != 1:
-            problems = [f"device with chassis serial {inp.facts.serial_number!r} not found"]
+            problems = [f"device with chassis serial {inp.serial!r} not found"]
         else:
             problems = _differences(planned, reader.interfaces(found[0].id))
         if not problems or clock() >= deadline:

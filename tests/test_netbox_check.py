@@ -15,6 +15,7 @@ from netboxsync.netbox import (
     IPAddressRecord,
     MACAddressRecord,
     Ref,
+    VirtualChassisRecord,
     VLANRecord,
     VRFRecord,
     check_device_file,
@@ -55,6 +56,7 @@ class FakeNetBox:
         self.mac_list = macs or {}
         #: site id -> VLANs
         self.vlan_list = vlans or []
+        self.chassis: list[VirtualChassisRecord] = []
 
     def find(
         self, kind: Creatable, name: str, *, site_id: int | None = None, ignore_case: bool = False
@@ -74,6 +76,9 @@ class FakeNetBox:
     def status(self) -> dict[str, Any]:
         return {}
 
+    def virtual_chassis(self, name: str) -> list[VirtualChassisRecord]:
+        return [c for c in self.chassis if c.name == name]
+
     def devices(
         self,
         *,
@@ -82,11 +87,14 @@ class FakeNetBox:
         rack_id: int | None = None,
         chassis_serial: str | None = None,
         name_prefix: str | None = None,
+        virtual_chassis_id: int | None = None,
     ) -> list[DeviceRecord]:
+        chassis = {c.id: c.name for c in self.chassis}
         return [
             d
             for d in self.device_list
             if (name is None or d.name.lower() == name.lower())
+            and (virtual_chassis_id is None or d.virtual_chassis == chassis.get(virtual_chassis_id))
             and (name_prefix is None or d.name.lower().startswith(name_prefix.lower()))
             and (site_id is None or d.site_id == site_id)
             and (rack_id is None or d.rack_id == rack_id)

@@ -293,9 +293,9 @@ def verify_ports(
         return []
 
     def compare() -> list[str]:
-        found = reader.devices(chassis_serial=inp.facts.serial_number)
+        found = reader.devices(chassis_serial=inp.serial)
         if len(found) != 1:
-            return [f"device with chassis serial {inp.facts.serial_number!r} not found"]
+            return [f"device with chassis serial {inp.serial!r} not found"]
         have = {i.name: i for i in reader.interfaces(found[0].id)}
         problems = []
         for p in ports:

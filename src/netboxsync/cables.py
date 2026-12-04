@@ -625,7 +625,7 @@ def checked_with_cables(inp: IngestInput, reader: NetBoxReader, report: CheckRep
 
 def own_placeholders(inp: IngestInput, reader: NetBoxReader) -> tuple[DeviceRecord, ...]:
     """Placeholders for this very device: by name, or by an advertised serial (D41 b2)."""
-    hostname, serial = inp.facts.hostname, inp.facts.serial_number
+    hostname, serial = inp.facts.hostname, inp.serial
     found = {
         d.id: d
         for d in candidates(hostname, reader, inp.domains)
@@ -652,9 +652,7 @@ def check_adoption(inp: IngestInput, reader: NetBoxReader, report: CheckReport) 
         )
         return
     ph = inp.placeholders[0]
-    real = [
-        d for d in reader.devices(chassis_serial=inp.facts.serial_number) if not is_placeholder(d)
-    ]
+    real = [d for d in reader.devices(chassis_serial=inp.serial) if not is_placeholder(d)]
     if real:
         report.errors.append(
             f"placeholder {where} duplicates this device, already #{real[0].id} "
@@ -693,9 +691,7 @@ def build_adoption(inp: IngestInput) -> list[Any]:
                 site=Site(name=ph.site),
                 # Sent empty to clear it: no longer a placeholder.
                 description="",
-                custom_fields={
-                    CHASSIS_SERIAL_FIELD: CustomFieldValue(text=inp.facts.serial_number)
-                },
+                custom_fields={CHASSIS_SERIAL_FIELD: CustomFieldValue(text=inp.serial)},
             )
         )
     ]
@@ -713,7 +709,7 @@ def verify_adoption(
     ph = inp.adopting
     if ph is None:
         return []
-    serial = inp.facts.serial_number
+    serial = inp.serial
 
     def compare() -> list[str]:
         found = reader.devices(chassis_serial=serial)
@@ -883,9 +879,9 @@ def verify(
         return []
 
     def compare() -> list[str]:
-        found = reader.devices(chassis_serial=inp.facts.serial_number)
+        found = reader.devices(chassis_serial=inp.serial)
         if len(found) != 1:
-            raise NetBoxError(f"device with chassis serial {inp.facts.serial_number!r} not found")
+            raise NetBoxError(f"device with chassis serial {inp.serial!r} not found")
         have = {i.name: i for i in reader.interfaces(found[0].id)}
         return [
             f"{link.local} has no cable to {link.device} {link.port}"

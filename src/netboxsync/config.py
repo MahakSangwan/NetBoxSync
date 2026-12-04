@@ -28,6 +28,14 @@ class _Strict(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
 
+class StackPlacement(_Strict):
+    """Where a stack member sits, if not where the device file's rack says (D44)."""
+
+    rack: Name | None = None
+    position: float | None = Field(default=None, gt=0)
+    face: Literal["front", "rear"] | None = None
+
+
 class DeviceStatus(StrEnum):
     """NetBox device statuses (dcim DeviceStatusChoices)."""
 
@@ -78,6 +86,8 @@ class DeviceFile(_Strict):
 
     #: Reference objects this run may create when NetBox doesn't have them.
     create: frozenset[Creatable] = frozenset()
+    #: A stack's other members' placement, by switch number (D44).
+    stack: dict[Annotated[int, Field(ge=1)], StackPlacement] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _check_placement(self) -> Self:
@@ -87,7 +97,32 @@ class DeviceFile(_Strict):
             raise ValueError("face needs position")
         if self.position is not None and (self.position * 2) % 1:
             raise ValueError("position must be a multiple of 0.5")
+        for number, member in self.stack.items():
+            rack, position, face = self.placement(number)
+            if member.face is not None and member.position is None:
+                raise ValueError(f"stack switch {number}: face needs position")
+            if position is not None and (rack is None or face is None):
+                raise ValueError(
+                    f"stack switch {number}: position needs a rack and a face, its own or "
+                    "the device's"
+                )
+            if position is not None and (position * 2) % 1:
+                raise ValueError(f"stack switch {number}: position must be a multiple of 0.5")
         return self
+
+    def placement(self, number: int) -> tuple[str | None, float | None, str | None]:
+        """A stack member's rack, position and face (D44): its own; with only a
+        position, the device's rack and face. A member not listed isn't placed."""
+        member = self.stack.get(number)
+        if member is None:
+            return None, None, None
+        if member.rack is None and member.position is not None:
+            return self.rack, member.position, member.face or self.face
+        return (
+            member.rack,
+            member.position,
+            member.face or (self.face if member.position is not None else None),
+        )
 
     def credentials(self) -> Credentials:
         """SSH credentials; the key passphrase comes from the environment only."""

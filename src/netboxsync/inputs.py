@@ -1,5 +1,6 @@
 """Everything one ingest works from: the device file, a snapshot, and NetBox's view."""
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -15,20 +16,33 @@ from netboxsync.netbox import (
 )
 from netboxsync.snapshot import GetterStatus, Snapshot
 
+#: A stack member's own port: three numbers, the first its switch number (D44).
+_MEMBER_PORT = re.compile(r"^(?!Ethernet\d)[A-Za-z-]+(\d+)/\d+/\d+$")
+
+
+def stack_members(snapshot: Snapshot, *, alone: bool = False) -> tuple[Any, ...]:
+    """The stack's members by switch number; () unless it's a stack of two or more
+    (or, with `alone`, a stackable switch on its own too) (D44)."""
+    if snapshot.status("stack_members") is not GetterStatus.OK:
+        return ()
+    members = tuple(sorted(snapshot.get("stack_members"), key=lambda m: m.number))
+    return members if len(members) > 1 or (alone and members) else ()
+
 
 def model_of(snapshot: Snapshot) -> str:
     """The device's product ID, as `show inventory` has it: the type's part number (D29).
 
     IOS facts read the model from `show version`'s `cisco WS-C3750-24TS (...)`
     line, which leaves off the licence suffix that `Model number`, the stack
-    members and the inventory have ("WS-C3750-24TS-S"). So: the stack master's
-    model; else the inventory item with the chassis serial; else the facts'.
+    members and the inventory have ("WS-C3750-24TS-S"). So: the model of the
+    stack member the device is (the lowest-numbered, D44); else the inventory
+    item with the chassis serial; else the facts'.
     """
     facts = snapshot.get("facts")
-    if snapshot.status("stack_members") is GetterStatus.OK:
-        for member in snapshot.get("stack_members"):
-            if member.master and member.model:
-                return str(member.model)
+    members = stack_members(snapshot, alone=True)
+    if members:
+        # A stack's device is its lowest-numbered switch (D44).
+        return str(members[0].model)
     if snapshot.status("inventory") is GetterStatus.OK:
         for item in snapshot.get("inventory"):
             if item.part_id and item.serial_number == facts.serial_number:
@@ -112,6 +126,11 @@ class IngestInput:
     #: Placeholders NetBox has for this very device (D41 b2): by its name, or
     #: by the serial an NX-OS neighbour advertised for it.
     placeholders: tuple[DeviceRecord, ...] = ()
+    #: For a stack: each other member's type in NetBox by switch number (None:
+    #: missing), and the ids of those types whose templates lack
+    #: `{vc_position}` (D44).
+    member_types: Mapping[int, DeviceTypeRecord | None] = field(default_factory=dict)
+    unrenamed_types: frozenset[int] = frozenset()
 
     @property
     def adopting(self) -> DeviceRecord | None:
@@ -124,6 +143,35 @@ class IngestInput:
     @property
     def driver(self) -> Driver:
         return DRIVERS[self.snapshot.driver]
+
+    @property
+    def stack(self) -> tuple[Any, ...]:
+        """The stack's members by switch number; () for a device on its own (D44)."""
+        return stack_members(self.snapshot)
+
+    @property
+    def serial(self) -> str:
+        """The device's chassis serial: a stack's is its lowest-numbered switch's,
+        which is named by the hostname (D44); the facts' serial is the master's."""
+        stack = self.stack
+        return str(stack[0].serial_number) if stack else str(self.facts.serial_number)
+
+    def owner(self, interface: str) -> int | None:
+        """The switch number of the stack member whose port this is; None when it
+        isn't a stack, or the port is the hostname device's (D44)."""
+        stack = self.stack
+        m = _MEMBER_PORT.match(interface) if stack else None
+        if m is None or int(m.group(1)) == stack[0].number:
+            return None
+        return int(m.group(1))
+
+    def member_name(self, member: Any) -> str:
+        """Its NetBox name: the hostname for the lowest-numbered switch, else
+        `<hostname>:<number>` (D44)."""
+        stack = self.stack
+        if not stack or member.number == stack[0].number:
+            return str(self.facts.hostname)
+        return f"{self.facts.hostname}:{member.number}"
 
     @property
     def model(self) -> str:

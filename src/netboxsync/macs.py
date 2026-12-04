@@ -77,7 +77,7 @@ def build_primary(inp: IngestInput) -> list[Any]:
 
 
 def _device_id(inp: IngestInput, reader: NetBoxReader) -> int | None:
-    found = reader.devices(chassis_serial=inp.facts.serial_number)
+    found = reader.devices(chassis_serial=inp.serial)
     return found[0].id if len(found) == 1 else None
 
 
@@ -123,7 +123,7 @@ def verify(
     def compare() -> list[str]:
         device_id = _device_id(inp, reader)
         if device_id is None:
-            return [f"device with chassis serial {inp.facts.serial_number!r} not found"]
+            return [f"device with chassis serial {inp.serial!r} not found"]
         have = {(r.mac, r.interface) for r in reader.mac_addresses(device_id)}
         return [
             f"MAC address {m.mac} isn't on {m.interface}"
@@ -150,7 +150,7 @@ def verify_primary(
     def compare() -> list[str]:
         device_id = _device_id(inp, reader)
         if device_id is None:
-            return [f"device with chassis serial {inp.facts.serial_number!r} not found"]
+            return [f"device with chassis serial {inp.serial!r} not found"]
         have = {i.name: i.primary_mac for i in reader.interfaces(device_id)}
         return [
             f"interface {m.interface} primary MAC is {have.get(m.interface)!r}, expected {m.mac!r}"

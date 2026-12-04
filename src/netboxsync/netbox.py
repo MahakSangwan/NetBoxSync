@@ -56,6 +56,14 @@ class Ref:
 
 
 @dataclass(frozen=True)
+class VirtualChassisRecord:
+    id: int
+    name: str
+    master_id: int | None
+    master: str | None
+
+
+@dataclass(frozen=True)
 class DeviceRecord:
     """A NetBox device, with its references by name (what the slices compare)."""
 
@@ -78,6 +86,9 @@ class DeviceRecord:
     #: Addresses with their mask, e.g. "10.0.0.5/24".
     #: How a placeholder is told apart (D41): status planned, this description.
     description: str = ""
+    #: Its virtual chassis (by name) and position in it (D44).
+    virtual_chassis: str | None = None
+    vc_position: int | None = None
     primary_ip4: str | None = None
     primary_ip6: str | None = None
 
@@ -192,6 +203,10 @@ class NetBoxReader(Protocol):
         """NetBox's /api/status/ document."""
         ...
 
+    def virtual_chassis(self, name: str) -> list[VirtualChassisRecord]:
+        """Virtual chassis with exactly this name (D44)."""
+        ...
+
     def devices(
         self,
         *,
@@ -200,6 +215,7 @@ class NetBoxReader(Protocol):
         rack_id: int | None = None,
         chassis_serial: str | None = None,
         name_prefix: str | None = None,
+        virtual_chassis_id: int | None = None,
     ) -> list[DeviceRecord]:
         """Devices matching every filter given; `name` and `name_prefix` ignore case."""
         ...
@@ -304,12 +320,14 @@ class PynetboxReader:
         rack_id: int | None = None,
         chassis_serial: str | None = None,
         name_prefix: str | None = None,
+        virtual_chassis_id: int | None = None,
     ) -> list[DeviceRecord]:
         filters: dict[str, Any] = {
             key: value
             for key, value in {
                 "name__ie": name,
                 "name__isw": name_prefix,
+                "virtual_chassis_id": virtual_chassis_id,
                 "site_id": site_id,
                 "rack_id": rack_id,
                 f"cf_{CHASSIS_SERIAL_FIELD}": chassis_serial,
@@ -321,6 +339,21 @@ class PynetboxReader:
             raise ValueError("devices() needs at least one filter")
         records = self._list("devices", lambda: self._api.dcim.devices.filter(**filters))
         return [_device(dict(r)) for r in records]
+
+    def virtual_chassis(self, name: str) -> list[VirtualChassisRecord]:
+        records = self._list(
+            "virtual chassis", lambda: self._api.dcim.virtual_chassis.filter(name=name)
+        )
+        return [
+            VirtualChassisRecord(
+                id=d["id"],
+                name=d["name"],
+                master_id=_nested(d.get("master"), "id"),
+                master=_nested(d.get("master")),
+            )
+            for d in (dict(r) for r in records)
+            if d.get("name") == name
+        ]
 
     def device_types(
         self, *, part_number: str | None = None, type_id: int | None = None
@@ -490,6 +523,8 @@ def _device(data: dict[str, Any]) -> DeviceRecord:
         primary_ip4=_nested(data.get("primary_ip4"), "address"),
         primary_ip6=_nested(data.get("primary_ip6"), "address"),
         description=data.get("description") or "",
+        virtual_chassis=_nested(data.get("virtual_chassis")),
+        vc_position=data.get("vc_position"),
     )
 
 
