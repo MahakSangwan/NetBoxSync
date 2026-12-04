@@ -428,6 +428,8 @@ def _run_import(
         log.info("%s", line)
     for line in report.imported:
         log.info("%s %s", "would import" if args.dry_run else "imported", line)
+    for line in report.renamed:
+        log.info("%s%s", "would be: " if args.dry_run else "", line)
     for line in report.warnings:
         log.warning("%s", line)
     for line in report.errors:

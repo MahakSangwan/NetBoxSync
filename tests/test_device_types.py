@@ -10,7 +10,7 @@ import yaml
 from netboxsync import cli, netbox, netbox_write
 from netboxsync.device_types import import_types, prepare
 from netboxsync.library import Library, LibraryError, TypeDefinition, TypeSource
-from netboxsync.netbox import NetBoxError
+from netboxsync.netbox import DeviceTypeRecord, NetBoxError
 from netboxsync.snapshot import write_snapshot
 from tests.test_interfaces import snapshot as snapshot_with_fex
 from tests.test_library import FILES, NEXUS_YAML, SHA, FakeGitHub
@@ -69,6 +69,7 @@ class FakeWriter:
         self.types: dict[int, dict[str, Any]] = {}
         self.templates: dict[str, list[dict[str, Any]]] = {}
         self.deleted: list[int] = []
+        self.renamed: dict[int, dict[str, str]] = {}
 
     def _id(self) -> int:
         self.next_id += 1
@@ -85,6 +86,9 @@ class FakeWriter:
         type_id = self._id()
         self.types[type_id] = fields
         return type_id
+
+    def rename_interface_templates(self, type_id: int, renames: dict[str, str]) -> None:
+        self.renamed[type_id] = renames
 
     def create_templates(self, endpoint: str, records: list[dict[str, Any]]) -> dict[str, int]:
         if endpoint == self.fail:
@@ -142,7 +146,11 @@ def test_import_writes_the_type_and_its_templates() -> None:
     assert fields["manufacturer"] == 1
     assert fields["part_number"] == "C9300-24P"
     interfaces = writer.templates["interface_templates"]
-    assert [i["name"] for i in interfaces] == ["GigabitEthernet1/0/1", "GigabitEthernet0/0"]
+    # A member port takes the stack placeholder (D44); the management port doesn't.
+    assert [i["name"] for i in interfaces] == [
+        "GigabitEthernet{vc_position:1}/0/1",
+        "GigabitEthernet0/0",
+    ]
     assert all(i["device_type"] == type_id for i in interfaces)
     assert interfaces[1]["mgmt_only"] is True
     # The outlet points at the power port (created after the console port).
@@ -153,6 +161,48 @@ def test_import_writes_the_type_and_its_templates() -> None:
         "Cisco C9300-24P: 'Catalyst 9300-24P' from library@aaaaaaa Cisco/C9300-24P.yaml "
         "(1 console ports, 1 power ports, 1 power outlets, 2 interfaces, 1 module bays)"
     ]
+
+
+def test_a_type_netbox_has_gets_its_templates_renamed_for_stacks() -> None:
+    from tests.test_netbox_check import FakeNetBox
+
+    c9300 = DeviceTypeRecord(
+        60,
+        "Catalyst 9300-24P",
+        "Cisco",
+        1.0,
+        True,
+        part_number="C9300-24P",
+        interface_template_count=3,
+    )
+    reader = FakeNetBox(
+        {},
+        device_types=[c9300],
+        templates={
+            60: {
+                "GigabitEthernet1/0/1": "1000base-t",
+                "TenGigabitEthernet1/1/1": "10gbase-x-sfpp",
+                "GigabitEthernet0/0": "1000base-t",
+            }
+        },
+    )
+    writer = FakeWriter()
+    report = import_types({("Cisco", "C9300-24P"): ["stack1"]}, Source(), reader, writer)
+    assert report.ok
+    assert writer.renamed == {
+        60: {
+            "GigabitEthernet1/0/1": "GigabitEthernet{vc_position:1}/0/1",
+            "TenGigabitEthernet1/1/1": "TenGigabitEthernet{vc_position:1}/1/1",
+        }
+    }
+    assert report.renamed == [
+        "Cisco C9300-24P: 2 interface template(s) renamed for stacks "
+        "(GigabitEthernet1/0/1 -> GigabitEthernet{vc_position:1}/0/1, ...)"
+    ]
+    # A dry run says so and writes nothing; renamed names aren't renamed again.
+    assert import_types({("Cisco", "C9300-24P"): []}, Source(), reader, None).renamed
+    reader.templates[60] = {"GigabitEthernet{vc_position:1}/0/1": "1000base-t"}
+    assert import_types({("Cisco", "C9300-24P"): []}, Source(), reader, None).renamed == []
 
 
 def test_missing_manufacturer_is_created() -> None:

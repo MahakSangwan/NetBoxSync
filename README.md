@@ -106,7 +106,11 @@ uv run netboxsync check   devices/              # references, device identity, r
 the given devices, of every device with a snapshot when none is given, or the
 given `--part-number`s (with `--manufacturer`, default Cisco). It downloads the
 library at `--library-ref` (a commit; default the latest on master), caches it
-under `~/.cache/netboxsync`, and leaves types NetBox already has alone.
+under `~/.cache/netboxsync`, and leaves types NetBox already has alone, except
+that it renames their stack member ports: an IOS interface template
+`GigabitEthernet1/0/1` becomes `GigabitEthernet{vc_position:1}/0/1`, which
+NetBox names `1/0/1` on a standalone switch and `N/0/1` on stack switch N
+(D44). Existing devices' interfaces aren't touched.
 
 `check` uses the newest snapshot unless `--snapshot FILE` is given; without
 any snapshot it checks the device file only.

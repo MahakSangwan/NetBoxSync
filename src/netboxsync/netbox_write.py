@@ -1,6 +1,7 @@
 """The only direct writes to NetBox, where Diode can't do the job (D1, D26).
 
-- Device types (D29): Diode's DeviceType has no component templates.
+- Device types (D29): Diode's DeviceType has no component templates; nor
+  can it rename them for stacks (D44).
 - Shared addresses (D33): Diode keeps one IP address per host address and
   VRF, so a second device's copy would move the first device's.
 - Cables that CDP/LLDP contradict (D41): Diode can't delete.
@@ -45,6 +46,10 @@ class NetBoxWriter(Protocol):
 
     def delete_device_type(self, type_id: int) -> None:
         """Delete a device type and (NetBox cascades) its templates."""
+        ...
+
+    def rename_interface_templates(self, type_id: int, renames: dict[str, str]) -> None:
+        """Rename a type's interface templates: old name -> new name (D44)."""
         ...
 
 
@@ -109,6 +114,17 @@ class PynetboxWriter:
                 record.delete()
 
         self._call(f"deleting device type #{type_id}", delete)
+
+    def rename_interface_templates(self, type_id: int, renames: dict[str, str]) -> None:
+        def rename() -> None:
+            templates = self._api.dcim.interface_templates.filter(device_type_id=type_id)
+            updates = [
+                {"id": t.id, "name": renames[t.name]} for t in templates if t.name in renames
+            ]
+            if updates:
+                self._api.dcim.interface_templates.update(updates)
+
+        self._call(f"renaming interface templates of device type #{type_id}", rename)
 
     def create_ip_address(self, fields: dict[str, Any]) -> int:
         record = self._call(

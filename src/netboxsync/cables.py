@@ -42,7 +42,7 @@ from netboxlabs.diode.sdk.ingester import (
     Site,
 )
 
-from netboxsync import interfaces
+from netboxsync import interfaces, stacks
 from netboxsync.addresses import poll
 from netboxsync.diode import TAG
 from netboxsync.inputs import FarDevice, IngestInput
@@ -547,7 +547,8 @@ def resolve(
                 if t.manufacturer == CISCO and t.part_number == part
             ]
             if len(typed) == 1:
-                types[part] = (typed[0], frozenset(reader.interface_templates(typed[0].id)))
+                names = stacks.resolve_templates(reader.interface_templates(typed[0].id))
+                types[part] = (typed[0], frozenset(names))
     return devices, types
 
 

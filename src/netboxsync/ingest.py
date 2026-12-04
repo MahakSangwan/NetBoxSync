@@ -14,7 +14,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from netboxsync import addresses, cables, devices, interfaces, macs, vlans
+from netboxsync import addresses, cables, devices, interfaces, macs, stacks, vlans
 from netboxsync.config import DeviceFile
 from netboxsync.inputs import FEXType, IngestInput, InterfaceView
 from netboxsync.netbox import CheckReport, NetBoxReader
@@ -189,7 +189,12 @@ def resolve(
     found = devices.netbox_device_types(inp, reader)
     device_type = found[0] if len(found) == 1 else None
 
-    templates = reader.interface_templates(device_type.id) if device_type is not None else {}
+    # A standalone device's `{vc_position:1}` templates name its ports "1/..." (D44).
+    templates = (
+        stacks.resolve_templates(reader.interface_templates(device_type.id))
+        if device_type is not None
+        else {}
+    )
     placeholders = cables.own_placeholders(inp, reader)
     adopting = replace(inp, device_type=device_type, placeholders=placeholders).adopting
     device = reader.devices(chassis_serial=inp.facts.serial_number)

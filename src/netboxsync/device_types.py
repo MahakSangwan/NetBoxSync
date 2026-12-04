@@ -19,6 +19,7 @@ from typing import Any
 from netboxsync.library import LibraryError, TypeDefinition, TypeSource
 from netboxsync.netbox import NetBoxError, NetBoxReader
 from netboxsync.netbox_write import NetBoxWriter
+from netboxsync.stacks import template_name
 
 log = logging.getLogger(__name__)
 
@@ -118,7 +119,10 @@ def prepare(definition: TypeDefinition) -> PreparedType:
         records = []
         unsupported: set[str] = set()
         for item in data.get(key) or []:
-            records.append({k: v for k, v in item.items() if k in allowed})
+            record = {k: v for k, v in item.items() if k in allowed}
+            if key == "interfaces" and isinstance(record.get("name"), str):
+                record["name"] = template_name(record["name"])  # stack members (D44)
+            records.append(record)
             unsupported |= {
                 k
                 for k in item
@@ -134,6 +138,8 @@ class ImportReport:
     imported: list[str] = field(default_factory=list)
     #: Already in NetBox, left alone.
     skipped: list[str] = field(default_factory=list)
+    #: Types NetBox has whose interface templates were renamed for stacks (D44).
+    renamed: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
@@ -196,6 +202,7 @@ def import_types(
         if existing:
             t = existing[0]
             report.skipped.append(f"{what}: already in NetBox as #{t.id} {t.model!r}")
+            _rename_for_stacks(t.id, what, reader, writer, report)
             if t.interface_template_count == 0:
                 report.warnings.append(
                     f"{what}: NetBox's type #{t.id} {t.model!r} has no interfaces, so its "
@@ -235,6 +242,30 @@ def import_types(
             continue
         report.imported.append(line)
     return report
+
+
+def _rename_for_stacks(
+    type_id: int,
+    what: str,
+    reader: NetBoxReader,
+    writer: NetBoxWriter | None,
+    report: ImportReport,
+) -> None:
+    """Give a type NetBox has the `{vc_position}` template names an import gives (D44)."""
+    renames = {
+        name: template_name(name)
+        for name in reader.interface_templates(type_id)
+        if template_name(name) != name
+    }
+    if not renames:
+        return
+    first, then = next(iter(renames.items()))
+    line = (
+        f"{what}: {len(renames)} interface template(s) renamed for stacks ({first} -> {then}, ...)"
+    )
+    if writer is not None:
+        writer.rename_interface_templates(type_id, renames)
+    report.renamed.append(line)
 
 
 def _write(prepared: PreparedType, writer: NetBoxWriter) -> None:
