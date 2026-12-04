@@ -142,7 +142,8 @@ def build(inp: IngestInput) -> list[Any]:
         # check makes sure the type exists and supplies its model.
         device_type=DeviceType(
             model=inp.device_type.model if inp.device_type else None,
-            part_number=facts.model,
+            # The type's own, so a type found by the older model isn't changed.
+            part_number=inp.device_type.part_number if inp.device_type else inp.model,
             manufacturer=manufacturer,
         ),
         platform=Platform(
@@ -192,17 +193,25 @@ def _check_custom_field(reader: NetBoxReader, report: CheckReport) -> bool:
 
 
 def netbox_device_types(inp: IngestInput, reader: NetBoxReader) -> list[DeviceTypeRecord]:
-    """NetBox's types with this device's manufacturer and part number (its model)."""
-    vendor, part_number = inp.facts.vendor, inp.facts.model
-    return [
-        t
-        for t in reader.device_types(part_number=part_number)
-        if t.manufacturer == vendor and t.part_number == part_number
-    ]
+    """NetBox's types with this device's manufacturer and part number (its model).
+
+    A type imported before the model came from the inventory may have the
+    shorter `show version` model as its part number: it's found by that too.
+    """
+    vendor = inp.facts.vendor
+    for part_number in dict.fromkeys((inp.model, inp.facts.model)):
+        found = [
+            t
+            for t in reader.device_types(part_number=part_number)
+            if t.manufacturer == vendor and t.part_number == part_number
+        ]
+        if found:
+            return found
+    return []
 
 
 def _check_device_type(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
-    what = f"device type {inp.facts.vendor} {inp.facts.model!r}"
+    what = f"device type {inp.facts.vendor} {inp.model!r}"
     found = netbox_device_types(inp, reader)
     if not found:
         report.errors.append(
@@ -215,7 +224,14 @@ def _check_device_type(inp: IngestInput, reader: NetBoxReader, report: CheckRepo
             + ", ".join(f"#{t.id} {t.model!r}" for t in found)
             + "); delete the extra ones"
         )
-    elif found[0].interface_template_count == 0:
+    elif found[0].part_number != inp.model:
+        t = found[0]
+        report.warnings.append(
+            f"{what} is NetBox's #{t.id} {t.model!r}, found by part number {t.part_number!r} "
+            f"(show version's model); the inventory says {inp.model!r}: set the type's part "
+            "number to that in NetBox"
+        )
+    if len(found) == 1 and found[0].interface_template_count == 0:
         report.warnings.append(
             f"{what} is NetBox's #{found[0].id} {found[0].model!r}, which has no interfaces: "
             "a new device gets none. If Diode created it, delete it and run import-types"

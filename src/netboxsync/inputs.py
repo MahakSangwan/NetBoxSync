@@ -13,7 +13,27 @@ from netboxsync.netbox import (
     Ref,
     VLANRecord,
 )
-from netboxsync.snapshot import Snapshot
+from netboxsync.snapshot import GetterStatus, Snapshot
+
+
+def model_of(snapshot: Snapshot) -> str:
+    """The device's product ID, as `show inventory` has it: the type's part number (D29).
+
+    IOS facts read the model from `show version`'s `cisco WS-C3750-24TS (...)`
+    line, which leaves off the licence suffix that `Model number`, the stack
+    members and the inventory have ("WS-C3750-24TS-S"). So: the stack master's
+    model; else the inventory item with the chassis serial; else the facts'.
+    """
+    facts = snapshot.get("facts")
+    if snapshot.status("stack_members") is GetterStatus.OK:
+        for member in snapshot.get("stack_members"):
+            if member.master and member.model:
+                return str(member.model)
+    if snapshot.status("inventory") is GetterStatus.OK:
+        for item in snapshot.get("inventory"):
+            if item.part_id and item.serial_number == facts.serial_number:
+                return str(item.part_id)
+    return str(facts.model)
 
 
 @dataclass(frozen=True)
@@ -104,6 +124,11 @@ class IngestInput:
     @property
     def driver(self) -> Driver:
         return DRIVERS[self.snapshot.driver]
+
+    @property
+    def model(self) -> str:
+        """The device's product ID: its type's part number (`model_of`)."""
+        return model_of(self.snapshot)
 
     @property
     def facts(self) -> Any:

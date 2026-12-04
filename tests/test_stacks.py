@@ -43,3 +43,90 @@ def test_a_standalone_device_reads_renamed_templates_as_before() -> None:
     inp = ingest.resolve(device_file(), make_snapshot(), reader)
     assert inp.interface_view is not None
     assert set(inp.interface_view.templates) == {"Ethernet1/1", "GigabitEthernet1/0/1"}
+
+
+# -- the device's model (D29) -------------------------------------------------
+
+
+class Snap:
+    """Just what model_of reads."""
+
+    def __init__(self, **getters: object) -> None:
+        self.getters = getters
+
+    def status(self, getter: str) -> object:
+        from netboxsync.snapshot import GetterStatus
+
+        return GetterStatus.OK if self.getters.get(getter) is not None else None
+
+    def get(self, getter: str) -> object:
+        return self.getters[getter]
+
+
+def facts(model: str = "WS-C3750-24TS", serial: str = "FOC1234") -> object:
+    from types import SimpleNamespace
+
+    return SimpleNamespace(model=model, serial_number=serial)
+
+
+def test_the_model_is_the_full_product_id() -> None:
+    from typing import Any, cast
+
+    from netsdk.cisco.ios import IOSStackMember
+    from netsdk.core import InventoryItem
+
+    from netboxsync.inputs import model_of
+
+    def member(number: int, model: str, master: bool) -> IOSStackMember:
+        return IOSStackMember(
+            number=number, model=model, serial_number=f"S{number}", master=master, ready=True
+        )
+
+    stack = [member(1, "WS-C3750-48TS-S", False), member(2, "WS-C3750-24TS-S", True)]
+    inventory = [
+        InventoryItem(name="1", part_id="WS-C3750-24TS-S", serial_number="FOC1234"),
+        InventoryItem(name="GigabitEthernet1/0/25", part_id="GLC-T", serial_number="X1"),
+    ]
+    # show version's `cisco WS-C3750-24TS (...)` line leaves off "-S".
+    assert model_of(cast(Any, Snap(facts=facts(), stack_members=stack))) == "WS-C3750-24TS-S"
+    assert model_of(cast(Any, Snap(facts=facts(), inventory=inventory))) == "WS-C3750-24TS-S"
+    assert model_of(cast(Any, Snap(facts=facts()))) == "WS-C3750-24TS"
+    # An inventory item with another serial isn't the chassis.
+    assert model_of(cast(Any, Snap(facts=facts(serial="OTHER"), inventory=inventory))) == (
+        "WS-C3750-24TS"
+    )
+
+
+def test_a_type_with_the_older_shorter_part_number_is_still_found() -> None:
+    from dataclasses import replace
+    from typing import Any, cast
+
+    from netsdk.core import InventoryItem
+
+    from netboxsync import devices
+    from netboxsync.inputs import IngestInput
+    from netboxsync.netbox import CheckReport
+    from netboxsync.snapshot import GetterResult, GetterStatus, dump_result
+    from tests.conftest import device_file
+    from tests.test_netbox_check import NEXUS, FakeNetBox
+    from tests.test_snapshot import make_snapshot
+
+    serial = make_snapshot().get("facts").serial_number
+    inventory = [InventoryItem(name="Chassis", part_id="N9K-C93180YC-EX-X", serial_number=serial)]
+    snap = make_snapshot(
+        inventory=GetterResult(
+            status=GetterStatus.OK, data=dump_result("cisco-nxos", "inventory", inventory)
+        )
+    )
+    inp = IngestInput(device_file(), snap)
+    assert inp.model == "N9K-C93180YC-EX-X"
+    reader = FakeNetBox({}, device_types=[NEXUS])  # part number N9K-C93180YC-EX
+    assert devices.netbox_device_types(inp, reader) == [NEXUS]
+    report = CheckReport()
+    devices._check_device_type(inp, reader, report)
+    assert report.ok
+    assert "the inventory says 'N9K-C93180YC-EX-X'" in report.warnings[0]
+    # The type keeps its own part number.
+    [entity] = devices.build(replace(inp, device_type=NEXUS))
+    assert entity.device.device_type.part_number == "N9K-C93180YC-EX"
+    assert cast(Any, NEXUS).part_number == "N9K-C93180YC-EX"
