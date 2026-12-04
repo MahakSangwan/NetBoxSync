@@ -4,7 +4,8 @@
   can it rename them for stacks (D44).
 - Shared addresses (D33): Diode keeps one IP address per host address and
   VRF, so a second device's copy would move the first device's.
-- Cables that CDP/LLDP contradict (D41): Diode can't delete.
+- Cables that CDP/LLDP contradict, and placeholders a device replaces (D41):
+  Diode can't delete.
 - A stack's virtual chassis master (D44): Diode matches a chassis by its
   master, so a new master after a failover would make it a second chassis.
 
@@ -67,13 +68,19 @@ class CableWriter(Protocol):
         ...
 
 
+class PlaceholderWriter(Protocol):
+    def delete_device(self, device_id: int) -> None:
+        """Delete a placeholder device (D41); one already gone is fine."""
+        ...
+
+
 class StackWriter(Protocol):
     def set_master(self, chassis_id: int, device_id: int) -> None:
         """Make a member device its virtual chassis's master (D44)."""
         ...
 
 
-class SliceWriter(AddressWriter, CableWriter, StackWriter, Protocol):
+class SliceWriter(AddressWriter, CableWriter, PlaceholderWriter, StackWriter, Protocol):
     """What the slices that write through the NetBox API need."""
 
 
@@ -154,6 +161,14 @@ class PynetboxWriter:
                 [{"id": chassis_id, "master": device_id}]
             ),
         )
+
+    def delete_device(self, device_id: int) -> None:
+        def delete() -> None:
+            record = self._api.dcim.devices.get(device_id)
+            if record is not None:
+                record.delete()
+
+        self._call(f"deleting device #{device_id}", delete)
 
     def delete_cable(self, cable_id: int) -> None:
         def delete() -> None:

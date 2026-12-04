@@ -123,6 +123,14 @@ def _checked_with_addresses(inp: IngestInput, reader: NetBoxReader, report: Chec
 SLICES: list[Slice] = [
     # A placeholder for this device gets its chassis serial first, so the
     # devices slice finds it by that and takes it over (D41 b2).
+    # Its other placeholders go first, through the API: Diode can't delete (D41).
+    Slice(
+        "replace placeholders",
+        cables.nothing,
+        cables.checked_with_adoption,
+        cables.verify_removed,
+        write=cables.delete_placeholders,
+    ),
     Slice("adopt placeholder", cables.build_adoption, cables.check_adoption, _verify_adoption),
     # A stack's other members first: one renamed away from the hostname gives
     # the name up before the devices slice sends it (D44).
@@ -235,8 +243,11 @@ def resolve(
     )
     member_types, unrenamed = _member_types(inp, reader)
     placeholders = cables.own_placeholders(inp, reader)
-    adopting = replace(inp, device_type=device_type, placeholders=placeholders).adopting
-    device = reader.devices(chassis_serial=inp.serial)
+    device = [d for d in reader.devices(chassis_serial=inp.serial) if not cables.is_placeholder(d)]
+    device_exists = bool(device)
+    adopting = replace(
+        inp, device_type=device_type, placeholders=placeholders, device_exists=device_exists
+    ).adopting
     if not device and adopting is not None:
         device = [adopting]  # its interfaces become this device's (D41 b2)
     present = reader.interfaces(device[0].id) if len(device) == 1 else []
@@ -278,6 +289,7 @@ def resolve(
         domains=domains,
         in_run=in_run,
         placeholders=placeholders,
+        device_exists=device_exists,
         member_types=member_types,
         unrenamed_types=unrenamed,
     )

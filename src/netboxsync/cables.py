@@ -55,7 +55,7 @@ from netboxsync.netbox import (
     NetBoxError,
     NetBoxReader,
 )
-from netboxsync.netbox_write import CableWriter
+from netboxsync.netbox_write import CableWriter, PlaceholderWriter
 from netboxsync.settings import strip_domain
 from netboxsync.snapshot import GetterStatus, Snapshot
 
@@ -640,44 +640,63 @@ def _type_name(d: DeviceRecord) -> str:
 
 
 def check_adoption(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
-    """Whether this device can take over its placeholder (D41 b2)."""
+    """Which placeholder this device takes over, and which it replaces (D41 b2)."""
     if not inp.placeholders:
         return
-    where = ", ".join(f"#{d.id} {d.name!r} in site {d.site!r}" for d in inp.placeholders)
-    gone = "delete it in NetBox; its cables come back as its neighbours are ingested"
-    if len(inp.placeholders) > 1:
-        report.errors.append(
-            f"NetBox has {len(inp.placeholders)} placeholders for this device ({where}); "
-            "keep the one to adopt and delete the others"
+    if inp.device_type is None and not inp.device_exists:
+        return  # the device check reports the missing type; nothing's decided yet
+    for ph in inp.discarded:
+        if inp.device_exists:
+            why = "NetBox has the device itself"
+        elif inp.device_type is not None and ph.device_type_id != inp.device_type.id:
+            why = (
+                f"its type is {_type_name(ph)}, this device's {inp.device_type.model!r}, and "
+                "NetBox wouldn't create the device's interfaces on a type change (D29)"
+            )
+        else:
+            why = "another placeholder of this device is adopted"
+        report.warnings.append(
+            f"placeholder #{ph.id} {ph.name!r} in site {ph.site!r} is deleted with the write "
+            f"token and replaced: {why}. Its cables come back from this device's neighbours "
+            "now, and from the others' as they're ingested (D41)"
         )
+    adopted = inp.adopting
+    if adopted is None:
         return
-    ph = inp.placeholders[0]
-    real = [d for d in reader.devices(chassis_serial=inp.serial) if not is_placeholder(d)]
-    if real:
-        report.errors.append(
-            f"placeholder {where} duplicates this device, already #{real[0].id} "
-            f"{real[0].name!r}: {gone}"
-        )
-        return
-    if inp.device_type is None:
-        return  # the device check reports the missing type
-    if inp.adopting is None:
-        report.errors.append(
-            f"placeholder {where} has type {_type_name(ph)}, this device is "
-            f"{inp.device_type.model!r}; NetBox wouldn't create its interfaces on a type "
-            f"change (D29): {gone}"
-        )
-        return
+    ph = adopted
     changes = []
     if ph.name != inp.facts.hostname:
         changes.append(f"renamed to {inp.facts.hostname!r}")
     if ph.site != inp.device_file.site:
         changes.append(f"moved to site {inp.device_file.site!r}")
     report.updates.append(
-        f"adopting placeholder {where}"
+        f"adopting placeholder #{ph.id} {ph.name!r} in site {ph.site!r}"
         + (f": {', '.join(changes)}" if changes else "")
         + "; its cables are kept (D41)"
     )
+
+
+def checked_with_adoption(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
+    """The placeholders replaced are checked with the adoption."""
+
+
+def delete_placeholders(
+    inp: IngestInput, reader: NetBoxReader, writer: Callable[[], PlaceholderWriter] | None
+) -> list[str]:
+    """Delete this device's placeholders it doesn't adopt; `writer` None is a dry run."""
+    gone = inp.discarded
+    if not gone:
+        return []
+    client = writer() if writer is not None else None
+    done = []
+    for ph in gone:
+        what = f"placeholder #{ph.id} {ph.name!r} in site {ph.site!r}"
+        if client is not None:
+            client.delete_device(ph.id)
+            done.append(f"deleted {what}")
+        else:
+            done.append(f"would delete {what}")
+    return done
 
 
 def build_adoption(inp: IngestInput) -> list[Any]:

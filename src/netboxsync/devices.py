@@ -264,8 +264,13 @@ def _identify(
 ) -> DeviceRecord | None:
     """The existing device this one will update, or None if it will be created."""
     hostname, serial = inp.facts.hostname, inp.serial
-    by_name = reader.devices(name=hostname, site_id=site.id) if site is not None else []
-    by_serial = reader.devices(chassis_serial=serial)
+    gone = {p.id for p in inp.discarded}  # deleted before the device is sent (D41)
+    by_name = [
+        d
+        for d in (reader.devices(name=hostname, site_id=site.id) if site is not None else [])
+        if d.id not in gone
+    ]
+    by_serial = [d for d in reader.devices(chassis_serial=serial) if d.id not in gone]
 
     if len(by_name) > 1 or len(by_serial) > 1:
         report.errors.append(

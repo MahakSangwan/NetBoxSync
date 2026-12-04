@@ -126,6 +126,8 @@ class IngestInput:
     #: Placeholders NetBox has for this very device (D41 b2): by its name, or
     #: by the serial an NX-OS neighbour advertised for it.
     placeholders: tuple[DeviceRecord, ...] = ()
+    #: NetBox has this device itself (by chassis serial), not as a placeholder.
+    device_exists: bool = False
     #: For a stack: each other member's type in NetBox by switch number (None:
     #: missing), and the ids of those types whose templates lack
     #: `{vc_position}` (D44).
@@ -134,11 +136,18 @@ class IngestInput:
 
     @property
     def adopting(self) -> DeviceRecord | None:
-        """The placeholder this ingest takes over: the only one, of this device's type."""
-        if len(self.placeholders) != 1 or self.device_type is None:
+        """The placeholder this ingest takes over: one of this device's own type
+        (the oldest, if there are several), unless NetBox has the device itself."""
+        if self.device_exists or self.device_type is None:
             return None
-        ph = self.placeholders[0]
-        return ph if ph.device_type_id == self.device_type.id else None
+        same = [p for p in self.placeholders if p.device_type_id == self.device_type.id]
+        return min(same, key=lambda p: p.id) if same else None
+
+    @property
+    def discarded(self) -> tuple[DeviceRecord, ...]:
+        """This device's other placeholders: deleted and replaced (D41)."""
+        keep = self.adopting
+        return tuple(p for p in self.placeholders if keep is None or p.id != keep.id)
 
     @property
     def driver(self) -> Driver:

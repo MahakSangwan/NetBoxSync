@@ -520,23 +520,59 @@ def test_an_advertised_serial_finds_the_placeholder_whatever_its_name() -> None:
     assert inp.adopting.id == 300
 
 
-def test_a_generic_placeholder_must_be_deleted_first() -> None:
+class DeviceWriter:
+    def __init__(self) -> None:
+        self.deleted: list[int] = []
+
+    def delete_device(self, device_id: int) -> None:
+        self.deleted.append(device_id)
+
+
+def test_a_generic_placeholder_is_deleted_and_replaced() -> None:
     inp, r = adopt(placeholder(300, "sw1", type_id=90))
     assert inp.adopting is None
+    assert [p.id for p in inp.discarded] == [300]
     assert cables.build_adoption(inp) == []
-    [error] = adoption_report(inp, r).errors
-    assert "has type 'Placeholder', this device is 'Nexus 93180YC-EX'" in error
-    assert "delete it in NetBox" in error
+    report = adoption_report(inp, r)
+    assert report.ok
+    assert (
+        "placeholder #300 'sw1' in site 'SFO-DC01' is deleted with the write token"
+        in (report.warnings[0])
+    )
+    assert "its type is 'Placeholder', this device's 'Nexus 93180YC-EX'" in report.warnings[0]
+    assert cables.delete_placeholders(inp, r, None) == [
+        "would delete placeholder #300 'sw1' in site 'SFO-DC01'"
+    ]
+    writer = DeviceWriter()
+    cables.delete_placeholders(inp, r, lambda: writer)
+    assert writer.deleted == [300]
 
 
-def test_two_placeholders_are_an_error() -> None:
-    inp, r = adopt(placeholder(300, "sw1"), placeholder(301, "SW1.example.net"))
-    assert "NetBox has 2 placeholders for this device" in adoption_report(inp, r).errors[0]
+def test_the_device_check_doesnt_take_a_doomed_placeholder_for_the_device() -> None:
+    from netboxsync import devices
+
+    doomed = placeholder(300, "sw1.example.net", type_id=90, site="NYC-DC01", site_id=10)
+    inp, r = adopt(doomed)
+    report = CheckReport()
+    devices.check(inp, r, report)
+    assert not any("chassis replaced" in u for u in report.updates)
+    assert any("will be created" in c or "device 'sw1.example.net'" in c for c in report.creates)
 
 
-def test_a_placeholder_next_to_the_device_itself_is_a_duplicate() -> None:
+def test_of_two_placeholders_the_oldest_of_the_type_is_adopted() -> None:
+    inp, r = adopt(placeholder(301, "SW1.example.net"), placeholder(300, "sw1"))
+    assert inp.adopting is not None
+    assert inp.adopting.id == 300
+    assert [p.id for p in inp.discarded] == [301]
+    report = adoption_report(inp, r)
+    assert "another placeholder of this device is adopted" in report.warnings[0]
+
+
+def test_a_placeholder_next_to_the_device_itself_is_deleted() -> None:
     inp, r = adopt(placeholder(300, "sw1", device_type_id=50), record(id=100))
-    assert "duplicates this device, already #100" in adoption_report(inp, r).errors[0]
+    assert inp.adopting is None
+    assert [p.id for p in inp.discarded] == [300]
+    assert "NetBox has the device itself" in adoption_report(inp, r).warnings[0]
 
 
 def test_no_placeholder_nothing_to_do() -> None:
