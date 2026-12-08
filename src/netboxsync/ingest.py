@@ -259,6 +259,28 @@ def resolve(
     if not device and adopting is not None:
         device = [adopting]  # its interfaces become this device's (D41 b2)
     present = reader.interfaces(device[0].id) if len(device) == 1 else []
+    if inp.stack:
+        # Each member's own ports, from its type and from its device (D44).
+        head = inp.stack[0].number
+        templates = stacks.member_templates(
+            reader.interface_templates(device_type.id) if device_type else {}, head
+        )
+        present = [i for i in present if inp.owner(i.name) is None]
+        for member in inp.stack[1:]:
+            t = member_types.get(member.number)
+            if t is not None:
+                for port, port_type in stacks.member_templates(
+                    reader.interface_templates(t.id), member.number
+                ).items():
+                    if inp.owner(port) == member.number:
+                        templates[port] = port_type
+            member_device = reader.devices(chassis_serial=member.serial_number)
+            if len(member_device) == 1:
+                present += [
+                    i
+                    for i in reader.interfaces(member_device[0].id)
+                    if inp.owner(i.name) == member.number
+                ]
     current = {i.name: i.type for i in present}
     current_lags = {i.name: i.lag for i in present if i.lag}
 

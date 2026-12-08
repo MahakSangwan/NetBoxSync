@@ -45,7 +45,7 @@ from netboxlabs.diode.sdk.ingester import (
 from netboxsync import interfaces, stacks
 from netboxsync.addresses import poll
 from netboxsync.diode import TAG
-from netboxsync.inputs import FarDevice, IngestInput
+from netboxsync.inputs import FarDevice, IngestInput, device_interfaces
 from netboxsync.netbox import (
     CHASSIS_SERIAL_FIELD,
     CheckReport,
@@ -417,7 +417,6 @@ def plan(inp: IngestInput) -> CablePlan:
     if inp.neighbours is None or inp.interface_view is None:
         return result
     found, result.disagree, result.portless = neighbours(inp)
-    hostname = inp.facts.hostname
     ours = inp.interface_view.records
     wanted: list[tuple[Link, InterfaceRecord | None]] = []
     new: dict[str, Placeholder] = {}
@@ -486,7 +485,7 @@ def plan(inp: IngestInput) -> CablePlan:
             far_port is not None
             and far_port.cable_id is not None
             and far_port.cable_id not in removed
-            and not _ends_at(far_port, hostname, link.local)
+            and not _ends_at(far_port, inp.device_for(link.local), link.local)
         ):
             removed.add(far_port.cable_id)
             end = far_port.link_peer or far_port.connected
@@ -780,7 +779,9 @@ def verify_removed(inp: IngestInput, reader: NetBoxReader, timeout: float) -> li
 
 def build(inp: IngestInput) -> list[Any]:
     df = inp.device_file
-    me = Device(name=inp.facts.hostname, site=Site(name=df.site))
+
+    def me(port: str) -> Any:
+        return Device(name=inp.device_for(port), site=Site(name=df.site))  # its member's (D44)
 
     def end(device: Any, port: str) -> Any:
         return GenericObject(object_interface=Interface(name=port, device=device))
@@ -788,7 +789,7 @@ def build(inp: IngestInput) -> list[Any]:
     return [
         Entity(
             cable=Cable(
-                a_terminations=[end(me, link.local)],
+                a_terminations=[end(me(link.local), link.local)],
                 b_terminations=[
                     end(Device(name=link.device, site=Site(name=link.site)), link.port)
                 ],
@@ -905,10 +906,10 @@ def verify(
         return []
 
     def compare() -> list[str]:
-        found = reader.devices(chassis_serial=inp.serial)
-        if len(found) != 1:
+        found = device_interfaces(inp, reader)
+        if found is None:
             raise NetBoxError(f"device with chassis serial {inp.serial!r} not found")
-        have = {i.name: i for i in reader.interfaces(found[0].id)}
+        have = {i.name: i for i in found}
         return [
             f"{link.local} has no cable to {link.device} {link.port}"
             for link in links

@@ -11,6 +11,9 @@ from netboxsync.netbox import (
     DeviceRecord,
     DeviceTypeRecord,
     InterfaceRecord,
+    IPAddressRecord,
+    MACAddressRecord,
+    NetBoxReader,
     Ref,
     VLANRecord,
 )
@@ -174,6 +177,14 @@ class IngestInput:
             return None
         return int(m.group(1))
 
+    def device_for(self, interface: str) -> str:
+        """The NetBox device an interface is on: its stack member's, else the
+        hostname's (D44)."""
+        number = self.owner(interface)
+        if number is None:
+            return str(self.facts.hostname)
+        return f"{self.facts.hostname}:{number}"
+
     def member_name(self, member: Any) -> str:
         """Its NetBox name: the hostname for the lowest-numbered switch, else
         `<hostname>:<number>` (D44)."""
@@ -191,3 +202,58 @@ class IngestInput:
     def facts(self) -> Any:
         """The snapshot's facts (an IOSFacts or NXOSFacts); facts are always ok (D8)."""
         return self.snapshot.get("facts")
+
+
+# -- reading NetBox back across a stack's devices (D44) -------------------------
+
+
+def stack_devices(inp: IngestInput, reader: NetBoxReader) -> list[tuple[int, int | None]] | None:
+    """(device id, the switch number whose ports it holds; None: the hostname
+    device's) for each of the device's NetBox devices; None when the device
+    itself isn't there. Found by chassis serial."""
+    found = reader.devices(chassis_serial=inp.serial)
+    if len(found) != 1:
+        return None
+    result: list[tuple[int, int | None]] = [(found[0].id, None)]
+    for member in inp.stack[1:]:
+        records = reader.devices(chassis_serial=member.serial_number)
+        if len(records) == 1:
+            result.append((records[0].id, member.number))
+    return result
+
+
+def device_interfaces(inp: IngestInput, reader: NetBoxReader) -> list[InterfaceRecord] | None:
+    """The device's interfaces, each from the stack member that owns it."""
+    devices = stack_devices(inp, reader)
+    if devices is None:
+        return None
+    return [
+        i
+        for device_id, number in devices
+        for i in reader.interfaces(device_id)
+        if inp.owner(i.name) == number
+    ]
+
+
+def device_macs(inp: IngestInput, reader: NetBoxReader) -> list[MACAddressRecord] | None:
+    devices = stack_devices(inp, reader)
+    if devices is None:
+        return None
+    return [
+        r
+        for device_id, number in devices
+        for r in reader.mac_addresses(device_id)
+        if inp.owner(r.interface or "") == number
+    ]
+
+
+def device_addresses(inp: IngestInput, reader: NetBoxReader) -> list[IPAddressRecord] | None:
+    devices = stack_devices(inp, reader)
+    if devices is None:
+        return None
+    return [
+        r
+        for device_id, number in devices
+        for r in reader.ip_addresses(device_id=device_id)
+        if inp.owner(r.interface or "") == number
+    ]

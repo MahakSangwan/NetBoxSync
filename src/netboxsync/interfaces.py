@@ -41,7 +41,7 @@ from netboxlabs.diode.sdk.diode.v1 import ingester_pb2 as pb
 from netboxlabs.diode.sdk.ingester import CustomFieldValue, Device, Entity, Interface, Site
 
 from netboxsync.diode import TAG
-from netboxsync.inputs import IngestInput
+from netboxsync.inputs import IngestInput, device_interfaces
 from netboxsync.netbox import PORT_MODE_FIELD, CheckReport, InterfaceRecord, NetBoxReader
 from netboxsync.snapshot import GetterStatus
 
@@ -137,12 +137,7 @@ def plan(inp: IngestInput) -> list[Planned]:
     view = inp.interface_view
     templates = view.templates if view else {}
     fex_ports = {name: t for fex in (view.fexes if view else ()) for name, t in fex.ports.items()}
-    reported = [
-        i
-        for i in inp.snapshot.get("interfaces")
-        # Other stack members' ports wait for D44 slice 3.
-        if not _SKIPPED.match(i.name) and inp.owner(i.name) is None
-    ]
+    reported = [i for i in inp.snapshot.get("interfaces") if not _SKIPPED.match(i.name)]
     members = lag_members(inp)
     in_netbox = view.current_lags if view and lags_collected(inp) else {}
     modes = port_modes(inp)
@@ -182,20 +177,22 @@ def plan(inp: IngestInput) -> list[Planned]:
 
 def build(inp: IngestInput) -> list[Any]:
     planned = plan(inp)
-    df, facts = inp.device_file, inp.facts
+    df = inp.device_file
     types = {p.name: p.type for p in planned}
 
-    def device() -> Any:
-        return Device(name=facts.hostname, site=Site(name=df.site))
+    def device(name: str) -> Any:
+        # A stack member's port is on that member's device (D44).
+        return Device(name=inp.device_for(name), site=Site(name=df.site))
 
     def parent(name: str) -> Any:
         # Carries the parent's type when this slice creates it too, so the
         # order Diode applies them in doesn't matter (D22).
-        return Interface(name=name, device=device(), type=types.get(name) or None)
+        return Interface(name=name, device=device(name), type=types.get(name) or None)
 
     def lag(p: Planned) -> Any:
         if p.lag is not None:
-            return Interface(name=p.lag, device=device(), type=LAG)
+            # Port-channels are the hostname device's, even for members' ports.
+            return Interface(name=p.lag, device=device(p.lag), type=LAG)
         # An empty reference tells Diode to clear the field.
         return pb.Interface() if p.clear_lag else None
 
@@ -203,7 +200,7 @@ def build(inp: IngestInput) -> list[Any]:
         Entity(
             interface=Interface(
                 name=p.name,
-                device=device(),
+                device=device(p.name),
                 type=p.type,
                 enabled=p.enabled,
                 mtu=p.mtu,
@@ -241,12 +238,6 @@ def check(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
         return
     _check_port_mode_field(reader, report)
     planned = plan(inp)
-    held = sorted(i.name for i in inp.snapshot.get("interfaces") if inp.owner(i.name) is not None)
-    if held:
-        report.warnings.append(
-            f"{len(held)} port(s) of other stack members aren't sent yet, nor their addresses "
-            f"(D44 slice 3): {_names(held)}"
-        )
     type_name = inp.device_type.model if inp.device_type else "its device type"
 
     for fex in view.fexes:
@@ -400,11 +391,11 @@ def verify(
         return []
     deadline = clock() + timeout
     while True:
-        found = reader.devices(chassis_serial=inp.serial)
-        if len(found) != 1:
+        found = device_interfaces(inp, reader)
+        if found is None:
             problems = [f"device with chassis serial {inp.serial!r} not found"]
         else:
-            problems = _differences(planned, reader.interfaces(found[0].id))
+            problems = _differences(planned, found)
         if not problems or clock() >= deadline:
             return problems
         log.debug("interfaces not applied yet: %d differences", len(problems))

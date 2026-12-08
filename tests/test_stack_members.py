@@ -294,37 +294,104 @@ def test_every_members_model_is_imported() -> None:
     assert wanted[("Cisco", "WS-C3750-24TS-S")] == ["sw3 switch 2"]
 
 
-def test_other_members_ports_wait_for_slice_3() -> None:
-    from netboxsync import addresses, interfaces
-    from netboxsync.netbox import CheckReport
+def with_ports(*extra: dict[str, Any]) -> Snapshot:
+    snap = stack_snapshot()
+    base = {"enabled": True, "oper_up": True, "link_status": "up", "protocol_status": "up"}
+    data = [*snap.getters["interfaces"].data, *({**base, **e} for e in extra)]
+    snap.getters["interfaces"] = GetterResult(status=GetterStatus.OK, data=data)
+    return snap
 
-    inp, r = stack_input()
+
+def test_each_port_is_on_its_members_device() -> None:
+    from netboxsync import interfaces
+
+    snap = with_ports(
+        {"name": "GigabitEthernet2/0/48", "description": "uplink", "mtu": 9000},
+        {"name": "Vlan10"},
+    )
+    inp, _ = stack_input(snap)
     assert inp.owner("GigabitEthernet1/0/1") is None  # the hostname device's
     assert inp.owner("GigabitEthernet2/0/48") == 2
     assert inp.owner("Vlan10") is None
     assert inp.owner("Ethernet1/2/3") is None  # NX-OS naming
-    names = {
+    assert inp.device_for("GigabitEthernet2/0/48") == "SW3:2"
+    entities = {e.interface.name: e.interface for e in interfaces.build(inp)}
+    assert entities["GigabitEthernet2/0/48"].device.name == "SW3:2"
+    assert entities["GigabitEthernet2/0/48"].description == "uplink"
+    assert [t.name for t in entities["GigabitEthernet2/0/48"].tags] == ["netboxsync"]
+    assert entities["GigabitEthernet1/0/1"].device.name == "SW3"
+    assert entities["Vlan10"].device.name == "SW3"
+
+
+def test_the_interface_view_spans_the_members() -> None:
+    from netboxsync.netbox import InterfaceRecord
+
+    r = netbox(
+        templates={
+            70: {"GigabitEthernet{vc_position:1}/0/1": "1000base-t", "FastEthernet0": "100base-tx"},
+            71: {
+                "GigabitEthernet{vc_position:1}/0/48": "1000base-t",
+                "FastEthernet0": "100base-tx",
+            },
+        }
+    )
+    r.device_list = [
+        record(id=100, name="SW3", chassis_serial="FOC1"),
+        record(id=102, name="SW3:2", chassis_serial="FOC2"),
+    ]
+    r.interface_list = {
+        100: [InterfaceRecord(1, "GigabitEthernet1/0/1", "1000base-t", True, None, "", None)],
+        102: [
+            InterfaceRecord(2, "GigabitEthernet2/0/48", "1000base-t", True, None, "", None),
+            InterfaceRecord(3, "FastEthernet0", "100base-tx", True, None, "", None),
+        ],
+    }
+    inp, _ = stack_input(reader=r)
+    view = inp.interface_view
+    assert view is not None
+    # Switch 2's ports come from its own type, at its position; its management
+    # port isn't the stack's.
+    assert set(view.templates) == {
+        "GigabitEthernet1/0/1",
+        "FastEthernet0",
+        "GigabitEthernet2/0/48",
+        "GigabitEthernet3/0/1",
+    }
+    assert set(view.current) == {"GigabitEthernet1/0/1", "GigabitEthernet2/0/48"}
+
+
+def test_addresses_macs_and_ports_read_back_across_members() -> None:
+    from netboxsync import addresses, interfaces
+    from netboxsync.inputs import device_interfaces
+    from netboxsync.netbox import InterfaceRecord
+
+    snap = with_ports({"name": "GigabitEthernet2/0/48", "mtu": 9000})
+    snap.getters["ip_addresses"] = GetterResult(
+        status=GetterStatus.OK,
+        data=[{"interface": "GigabitEthernet2/0/48", "address": "10.9.9.1/30"}],
+    )
+    r = netbox(
+        templates={
+            70: {"GigabitEthernet1/0/1": "1000base-t"},
+            71: {"GigabitEthernet1/0/48": "1000base-t"},
+        }
+    )
+    r.device_list = [
+        record(id=100, name="SW3", chassis_serial="FOC1"),
+        record(id=102, name="SW3:2", chassis_serial="FOC2"),
+    ]
+    r.interface_list = {
+        100: [InterfaceRecord(1, "GigabitEthernet1/0/1", "1000base-t", True, None, "", None)],
+        102: [InterfaceRecord(2, "GigabitEthernet2/0/48", "1000base-t", True, 9000, "", None)],
+    }
+    inp, _ = stack_input(snap, reader=r)
+    [a] = addresses.plan(inp)
+    assert addresses._ip(inp, a).assigned_object_interface.device.name == "SW3:2"
+    assert {i.name for i in device_interfaces(inp, r) or []} == {
         "GigabitEthernet1/0/1",
         "GigabitEthernet2/0/48",
     }
-    snap = stack_snapshot()
-    data = [
-        *snap.getters["interfaces"].data,
-        {
-            "name": "GigabitEthernet2/0/48",
-            "enabled": True,
-            "oper_up": True,
-            "link_status": "up",
-            "protocol_status": "up",
-        },
-    ]
-    snap.getters["interfaces"] = GetterResult(status=GetterStatus.OK, data=data)
-    inp, r = stack_input(snap)
-    assert {p.name for p in interfaces.plan(inp)} == names - {"GigabitEthernet2/0/48"}
-    report = CheckReport()
-    interfaces.check(inp, r, report)
-    assert any("1 port(s) of other stack members aren't sent yet" in w for w in report.warnings)
-    assert addresses.plan(inp) == []
+    assert interfaces.verify(inp, r, timeout=0) == []
 
 
 def test_member_ports_named_for_another_position_are_renumbered() -> None:
@@ -363,3 +430,13 @@ def test_member_ports_named_for_another_position_are_renumbered() -> None:
         "SW3:2: FastEthernet1/0/5 still isn't FastEthernet2/0/5",
         "SW3:2: GigabitEthernet1/0/1 still isn't GigabitEthernet2/0/1",
     ]
+
+
+def test_macs_switchports_and_cables_name_the_member() -> None:
+    from netboxsync import macs, vlans
+
+    inp, _ = stack_input()
+    assert macs._interface(inp, "GigabitEthernet2/0/48").device.name == "SW3:2"
+    assert macs._interface(inp, "GigabitEthernet1/0/48").device.name == "SW3"
+    assert vlans.build_ports(inp) == []  # no switchports collected here
+    assert inp.device_for("Port-channel1") == "SW3"

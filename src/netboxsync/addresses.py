@@ -32,7 +32,12 @@ from typing import Any
 from netboxlabs.diode.sdk.ingester import VRF, Device, Entity, Interface, IPAddress, Site
 
 from netboxsync.diode import TAG
-from netboxsync.inputs import IngestInput
+from netboxsync.inputs import (
+    IngestInput,
+    device_addresses,
+    device_interfaces,
+    stack_devices,
+)
 from netboxsync.netbox import (
     CheckReport,
     IPAddressRecord,
@@ -84,8 +89,6 @@ def plan(inp: IngestInput) -> list[PlannedAddress]:
     for a in inp.snapshot.get("ip_addresses"):
         if a.address.version == 6 and a.address.ip.is_link_local:
             continue
-        if inp.owner(a.interface) is not None:
-            continue  # another stack member's port: D44 slice 3
         planned.append(
             PlannedAddress(
                 address=str(a.address),
@@ -97,15 +100,17 @@ def plan(inp: IngestInput) -> list[PlannedAddress]:
     return planned
 
 
-def _device(inp: IngestInput) -> Any:
-    return Device(name=inp.facts.hostname, site=Site(name=inp.device_file.site))
+def _device(inp: IngestInput, interface: str | None = None) -> Any:
+    """The device, or the stack member an interface is on (D44)."""
+    name = inp.device_for(interface) if interface else inp.facts.hostname
+    return Device(name=name, site=Site(name=inp.device_file.site))
 
 
 def _ip(inp: IngestInput, a: PlannedAddress, *, tags: bool = True) -> Any:
     return IPAddress(
         address=a.address,
         vrf=VRF(name=a.vrf) if a.vrf else None,
-        assigned_object_interface=Interface(name=a.interface, device=_device(inp)),
+        assigned_object_interface=Interface(name=a.interface, device=_device(inp, a.interface)),
         role=SECONDARY if a.secondary else None,
         tags=[TAG] if tags else None,
     )
@@ -192,9 +197,9 @@ def _host(r: IPAddressRecord) -> str:
     return str(ipaddress.ip_interface(r.address).ip)
 
 
-def _device_id(inp: IngestInput, reader: NetBoxReader) -> int | None:
-    found = reader.devices(chassis_serial=inp.serial)
-    return found[0].id if len(found) == 1 else None
+def _own_ids(inp: IngestInput, reader: NetBoxReader) -> set[int]:
+    """The ids of the device's NetBox devices: a stack's members too (D44)."""
+    return {device_id for device_id, _ in stack_devices(inp, reader) or []}
 
 
 def find_shared(inp: IngestInput, reader: NetBoxReader) -> frozenset[tuple[str, str | None]]:
@@ -204,11 +209,13 @@ def find_shared(inp: IngestInput, reader: NetBoxReader) -> frozenset[tuple[str, 
     planned = {(a.host, a.vrf) for a in plan(inp)}
     if not planned:
         return frozenset()
-    own = _device_id(inp, reader)
+    own = _own_ids(inp, reader)
     return frozenset(
         key
         for r in reader.ip_addresses(addresses=sorted({host for host, _ in planned}))
-        if (key := (_host(r), r.vrf)) in planned and r.device_id is not None and r.device_id != own
+        if (key := (_host(r), r.vrf)) in planned
+        and r.device_id is not None
+        and r.device_id not in own
     )
 
 
@@ -225,11 +232,12 @@ def write_shared(
     todo = [a for a in plan(inp) if is_shared(inp, a)]
     if not todo:
         return []
-    device_id = _device_id(inp, reader)
-    if device_id is None:
+    ports = device_interfaces(inp, reader)
+    addresses = device_addresses(inp, reader)
+    if ports is None or addresses is None:
         raise NetBoxError(f"device with chassis serial {inp.serial!r} not found")
-    interface_ids = {i.name: i.id for i in reader.interfaces(device_id)}
-    have = {(_host(r), r.vrf): r for r in reader.ip_addresses(device_id=device_id)}
+    interface_ids = {i.name: i.id for i in ports}
+    have = {(_host(r), r.vrf): r for r in addresses}
     client = writer() if writer is not None else None
     verb = "" if client is not None else "would be "
     done = []
@@ -305,7 +313,7 @@ def check(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
                 "NetBox would keep only one"
             )
 
-    device_id = _device_id(inp, reader)
+    own = _own_ids(inp, reader)
     hostname = inp.facts.hostname
     known: dict[str, list[IPAddressRecord]] = {}
     for r in reader.ip_addresses(addresses=[a.host for a in planned]) if planned else []:
@@ -315,7 +323,7 @@ def check(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
     also: dict[tuple[str, str | None], list[IPAddressRecord]] = {}
     for a in planned:
         same = [r for r in known.get(a.host, []) if r.vrf == a.vrf]
-        others = [r for r in same if r.device_id is not None and r.device_id != device_id]
+        others = [r for r in same if r.device_id is not None and r.device_id not in own]
         if others:
             shared[(a.host, a.vrf)] = a
             also[(a.host, a.vrf)] = others
@@ -345,11 +353,10 @@ def check(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
             )
     _check_vrfs(inp, reader, report)
 
-    if device_id is not None:
+    present = device_addresses(inp, reader)
+    if present is not None:
         wanted = {(a.host, a.vrf) for a in planned}
-        stale = [
-            r for r in reader.ip_addresses(device_id=device_id) if (_host(r), r.vrf) not in wanted
-        ]
+        stale = [r for r in present if (_host(r), r.vrf) not in wanted]
         if stale:
             report.warnings.append(
                 f"{len(stale)} address(es) on {hostname} in NetBox aren't on the device any "
@@ -483,10 +490,10 @@ def verify(
         return []
 
     def compare() -> list[str]:
-        device = reader.devices(chassis_serial=inp.serial)
-        if len(device) != 1:
+        found = device_addresses(inp, reader)
+        if found is None:
             return [f"device with chassis serial {inp.serial!r} not found"]
-        have = {(_host(r), r.vrf): r for r in reader.ip_addresses(device_id=device[0].id)}
+        have = {(_host(r), r.vrf): r for r in found}
         problems = []
         for a in planned:
             r = have.get((a.host, a.vrf))

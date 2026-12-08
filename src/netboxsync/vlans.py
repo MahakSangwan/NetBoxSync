@@ -25,7 +25,7 @@ from netboxlabs.diode.sdk.ingester import VLAN, Device, Entity, Interface, Site
 
 from netboxsync import interfaces
 from netboxsync.addresses import poll
-from netboxsync.inputs import IngestInput
+from netboxsync.inputs import IngestInput, device_interfaces
 from netboxsync.netbox import CheckReport, NetBoxReader, VLANRecord
 from netboxsync.snapshot import GetterStatus
 
@@ -216,7 +216,8 @@ def plan_ports(inp: IngestInput) -> PortPlan:
 
 
 def build_ports(inp: IngestInput) -> list[Any]:
-    device = Device(name=inp.facts.hostname, site=_site(inp))
+    def device(name: str) -> Any:
+        return Device(name=inp.device_for(name), site=_site(inp))  # its stack member's (D44)
 
     def vlan(vid: int) -> Any:
         return VLAN(vid=vid)
@@ -225,7 +226,7 @@ def build_ports(inp: IngestInput) -> list[Any]:
         Entity(
             interface=Interface(
                 name=p.interface,
-                device=device,
+                device=device(p.interface),
                 mode=p.mode,
                 untagged_vlan=vlan(p.untagged) if p.untagged is not None else None,
                 tagged_vlans=[vlan(v) for v in p.tagged] or None,
@@ -293,10 +294,10 @@ def verify_ports(
         return []
 
     def compare() -> list[str]:
-        found = reader.devices(chassis_serial=inp.serial)
-        if len(found) != 1:
+        found = device_interfaces(inp, reader)
+        if found is None:
             return [f"device with chassis serial {inp.serial!r} not found"]
-        have = {i.name: i for i in reader.interfaces(found[0].id)}
+        have = {i.name: i for i in found}
         problems = []
         for p in ports:
             r = have.get(p.interface)

@@ -63,6 +63,17 @@ def resolve_templates(templates: dict[str, str], position: int | None = None) ->
     return {resolve(name, position): type_ for name, type_ in templates.items()}
 
 
+def member_templates(templates: dict[str, str], number: int) -> dict[str, str]:
+    """A stack member's ports as NetBox has them once renumbered (D44): every
+    three-number port starts with its switch number, whether the template says
+    `{vc_position}` or `1`; the rest as NetBox fills them in."""
+    result = {}
+    for name, type_ in resolve_templates(templates, number).items():
+        m = _PORT.match(name)
+        result[f"{m.group(1)}{number}{m.group(3)}" if m else name] = type_
+    return result
+
+
 # -- members and the virtual chassis (D44, slice 2) ---------------------------
 #
 # The lowest-numbered switch is the device named by the hostname, sent by the

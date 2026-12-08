@@ -21,7 +21,7 @@ from netboxlabs.diode.sdk.ingester import Device, Entity, Interface, MACAddress,
 from netboxsync import interfaces
 from netboxsync.addresses import poll
 from netboxsync.diode import TAG
-from netboxsync.inputs import IngestInput
+from netboxsync.inputs import IngestInput, device_interfaces, device_macs
 from netboxsync.netbox import CheckReport, NetBoxReader
 
 
@@ -51,7 +51,7 @@ def plan(inp: IngestInput) -> list[PlannedMAC]:
 
 
 def _interface(inp: IngestInput, name: str) -> Any:
-    device = Device(name=inp.facts.hostname, site=Site(name=inp.device_file.site))
+    device = Device(name=inp.device_for(name), site=Site(name=inp.device_file.site))
     return Interface(name=name, device=device)
 
 
@@ -76,21 +76,12 @@ def build_primary(inp: IngestInput) -> list[Any]:
     return entities
 
 
-def _device_id(inp: IngestInput, reader: NetBoxReader) -> int | None:
-    found = reader.devices(chassis_serial=inp.serial)
-    return found[0].id if len(found) == 1 else None
-
-
 def check(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
     planned = plan(inp)
     if not planned:
         return
-    device_id = _device_id(inp, reader)
-    have = (
-        {(r.mac, r.interface) for r in reader.mac_addresses(device_id)}
-        if device_id is not None
-        else set()
-    )
+    found = device_macs(inp, reader)
+    have = {(r.mac, r.interface) for r in found} if found is not None else set()
     wanted = {(m.mac, m.interface) for m in planned}
     new = len(wanted - have)
     if new:
@@ -121,10 +112,10 @@ def verify(
         return []
 
     def compare() -> list[str]:
-        device_id = _device_id(inp, reader)
-        if device_id is None:
+        found = device_macs(inp, reader)
+        if found is None:
             return [f"device with chassis serial {inp.serial!r} not found"]
-        have = {(r.mac, r.interface) for r in reader.mac_addresses(device_id)}
+        have = {(r.mac, r.interface) for r in found}
         return [
             f"MAC address {m.mac} isn't on {m.interface}"
             for m in planned
@@ -148,10 +139,10 @@ def verify_primary(
         return []
 
     def compare() -> list[str]:
-        device_id = _device_id(inp, reader)
-        if device_id is None:
+        found = device_interfaces(inp, reader)
+        if found is None:
             return [f"device with chassis serial {inp.serial!r} not found"]
-        have = {i.name: i.primary_mac for i in reader.interfaces(device_id)}
+        have = {i.name: i.primary_mac for i in found}
         return [
             f"interface {m.interface} primary MAC is {have.get(m.interface)!r}, expected {m.mac!r}"
             for m in planned
