@@ -523,6 +523,10 @@ def test_an_advertised_serial_finds_the_placeholder_whatever_its_name() -> None:
 class DeviceWriter:
     def __init__(self) -> None:
         self.deleted: list[int] = []
+        self.cables: list[int] = []
+
+    def delete_cable(self, cable_id: int) -> None:
+        self.cables.append(cable_id)
 
     def delete_device(self, device_id: int) -> None:
         self.deleted.append(device_id)
@@ -543,9 +547,12 @@ def test_a_generic_placeholder_is_deleted_and_replaced() -> None:
     assert cables.delete_placeholders(inp, r, None) == [
         "would delete placeholder #300 'sw1' in site 'SFO-DC01'"
     ]
+    # Its cables go first: left behind, they held the far ports (found live).
+    r.interface_list[300] = [port(300, "Ethernet1/49", cable_id=7), port(300, "mgmt0")]
     writer = DeviceWriter()
-    cables.delete_placeholders(inp, r, lambda: writer)
-    assert writer.deleted == [300]
+    done = cables.delete_placeholders(inp, r, lambda: writer)
+    assert (writer.cables, writer.deleted) == ([7], [300])
+    assert done == ["deleted placeholder #300 'sw1' in site 'SFO-DC01' and its 1 cable(s)"]
 
 
 def test_the_device_check_doesnt_take_a_doomed_placeholder_for_the_device() -> None:

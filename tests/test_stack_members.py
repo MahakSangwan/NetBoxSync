@@ -175,10 +175,9 @@ def test_check_lists_the_new_chassis_and_members() -> None:
     assert "stack switch 2: device 'SW3:2' (WS-C3750-24TS-S, chassis serial 'FOC2')" in (
         report.creates
     )
-    # Switch 2's type still names its ports 1/x/x.
+    # Diode adds a new member to the chassis only after creating it (D44).
     assert any(
-        e.startswith("stack switch 2: device type 'Catalyst 3750-24TS' still names")
-        for e in report.errors
+        u.startswith("stack switch 2: its ports are renumbered to 2/x/x") for u in report.updates
     )
 
 
@@ -252,6 +251,9 @@ class Writer:
     def set_master(self, chassis_id: int, device_id: int) -> None:
         self.masters.append((chassis_id, device_id))
 
+    def rename_interfaces(self, renames: dict[int, str]) -> None:
+        self.renames = renames
+
 
 def test_the_master_is_set_through_the_api() -> None:
     r = netbox()
@@ -323,3 +325,41 @@ def test_other_members_ports_wait_for_slice_3() -> None:
     interfaces.check(inp, r, report)
     assert any("1 port(s) of other stack members aren't sent yet" in w for w in report.warnings)
     assert addresses.plan(inp) == []
+
+
+def test_member_ports_named_for_another_position_are_renumbered() -> None:
+    from netboxsync.netbox import InterfaceRecord
+
+    def port(i: int, name: str) -> InterfaceRecord:
+        return InterfaceRecord(i, name, "100base-tx", True, None, "", None)
+
+    r = netbox()
+    r.device_list = [
+        record(id=100, name="SW3", chassis_serial="FOC1"),
+        record(id=102, name="SW3:2", chassis_serial="FOC2"),
+    ]
+    r.interface_list = {
+        100: [port(1, "FastEthernet1/0/5")],  # switch 1: right as it is
+        102: [
+            port(2, "FastEthernet1/0/5"),
+            port(3, "GigabitEthernet1/0/1"),
+            port(4, "FastEthernet0"),  # the management port: two numbers
+            port(5, "GigabitEthernet2/0/2"),
+        ],
+    }
+    inp, _ = stack_input(reader=r)
+    assert stacks_.renumbering(inp, r) == {
+        2: ("SW3:2", "FastEthernet1/0/5", "FastEthernet2/0/5"),
+        3: ("SW3:2", "GigabitEthernet1/0/1", "GigabitEthernet2/0/1"),
+    }
+    assert stacks_.renumber_ports(inp, r, None) == [
+        "would be: SW3:2: 2 port(s) renumbered (FastEthernet1/0/5 -> FastEthernet2/0/5, ...)"
+    ]
+
+    writer = Writer()
+    stacks_.renumber_ports(inp, r, lambda: writer)
+    assert writer.renames == {2: "FastEthernet2/0/5", 3: "GigabitEthernet2/0/1"}
+    assert stacks_.verify_renumbered(inp, r, 0) == [
+        "SW3:2: FastEthernet1/0/5 still isn't FastEthernet2/0/5",
+        "SW3:2: GigabitEthernet1/0/1 still isn't GigabitEthernet2/0/1",
+    ]

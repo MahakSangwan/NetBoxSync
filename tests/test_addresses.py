@@ -252,6 +252,7 @@ def test_slices_run_in_order() -> None:
         "stack members",
         "devices",
         "stack master",
+        "stack ports",
         "interfaces",
         "MAC addresses",
         "primary MACs",

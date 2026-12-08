@@ -164,14 +164,6 @@ def check_members(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -
 
     found = {m.number: reader.devices(chassis_serial=m.serial_number) for m in stack}
     stack_ids = {d.id for records in found.values() for d in records} | {d.id for d in in_chassis}
-    head_type = inp.device_type
-    if (
-        not found[head.number]
-        and head.number != 1
-        and head_type
-        and head_type.id in (inp.unrenamed_types)
-    ):
-        report.errors.append(_unrenamed(head.number, head_type.model))
     for member in others(inp):
         name = inp.member_name(member)
         who = f"stack switch {member.number}: "
@@ -212,10 +204,14 @@ def check_members(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -
             report.creates.append(
                 f"{who}device {name!r} ({member.model}, chassis serial {member.serial_number!r})"
             )
-            if t is not None and t.id in inp.unrenamed_types:
-                report.errors.append(who + _unrenamed(member.number, t.model))
+            report.updates.append(
+                f"{who}its ports are renumbered to {member.number}/x/x once it's created: Diode "
+                "adds it to the chassis only afterwards (D44)"
+            )
         _check_placement(inp, reader, site, member, t, stack_ids, report)
     _check_overlaps(inp, report)
+    for line in _renumber_lines(renumbering(inp, reader)):
+        report.updates.append(f"{line} through the NetBox API (D44)")
 
     master = _master(inp)
     if master is not None and chassis and len(chassis) == 1:
@@ -227,11 +223,65 @@ def check_members(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -
             )
 
 
-def _unrenamed(number: int, model: str) -> str:
-    return (
-        f"device type {model!r} still names its ports '1/...', so NetBox would give switch "
-        f"{number} the wrong names; ingest renames them ('import-types' on its own) (D44)"
-    )
+#: A stack member's own port: three numbers, the first its switch number.
+_PORT = re.compile(r"^(?!Ethernet\d)([A-Za-z-]+)(\d+)(/\d+/\d+)$")
+
+
+def renumbering(inp: IngestInput, reader: NetBoxReader) -> dict[int, tuple[str, str, str]]:
+    """Member ports NetBox named for another position: interface id -> (member's
+    name, old name, new name) (D44).
+
+    Diode creates a member outside its chassis and adds it afterwards, so NetBox
+    names its ports from the template with the fallback 1. A standalone switch
+    that joins a stack keeps its "1/..." names too.
+    """
+    result: dict[int, tuple[str, str, str]] = {}
+    for member in inp.stack:
+        found = reader.devices(chassis_serial=member.serial_number)
+        if len(found) != 1:
+            continue
+        ports = reader.interfaces(found[0].id)
+        names = {i.name for i in ports}
+        for port in ports:
+            m = _PORT.match(port.name)
+            if m is None or int(m.group(2)) == member.number:
+                continue
+            new = f"{m.group(1)}{member.number}{m.group(3)}"
+            if new not in names:
+                result[port.id] = (inp.member_name(member), port.name, new)
+    return result
+
+
+def _renumber_lines(renames: dict[int, tuple[str, str, str]]) -> list[str]:
+    by_device: dict[str, list[tuple[str, str]]] = {}
+    for device, old, new in renames.values():
+        by_device.setdefault(device, []).append((old, new))
+    return [
+        f"{device}: {len(pairs)} port(s) renumbered ({pairs[0][0]} -> {pairs[0][1]}, ...)"
+        for device, pairs in sorted(by_device.items())
+    ]
+
+
+def renumber_ports(
+    inp: IngestInput, reader: NetBoxReader, writer: Callable[[], StackWriter] | None
+) -> list[str]:
+    """Rename member ports to their switch's number; `writer` None is a dry run."""
+    if not inp.stack:
+        return []
+    renames = renumbering(inp, reader)
+    if not renames:
+        return []
+    lines = _renumber_lines(renames)
+    if writer is None:
+        return [f"would be: {line}" for line in lines]
+    writer().rename_interfaces({i: new for i, (_, _, new) in renames.items()})
+    return lines
+
+
+def verify_renumbered(inp: IngestInput, reader: NetBoxReader, timeout: float) -> list[str]:
+    if not inp.stack:
+        return []
+    return [f"{d}: {old} still isn't {new}" for d, old, new in renumbering(inp, reader).values()]
 
 
 def _check_placement(

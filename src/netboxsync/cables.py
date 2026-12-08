@@ -692,8 +692,15 @@ def delete_placeholders(
     for ph in gone:
         what = f"placeholder #{ph.id} {ph.name!r} in site {ph.site!r}"
         if client is not None:
+            # Its cables first: deleting the device left them holding the far
+            # ports, and NetBox then refused a new cable there (found live).
+            cable_ids = {i.cable_id for i in reader.interfaces(ph.id) if i.cable_id}
+            for cable_id in sorted(cable_ids):
+                client.delete_cable(cable_id)
             client.delete_device(ph.id)
-            done.append(f"deleted {what}")
+            done.append(
+                f"deleted {what}" + (f" and its {len(cable_ids)} cable(s)" if cable_ids else "")
+            )
         else:
             done.append(f"would delete {what}")
     return done

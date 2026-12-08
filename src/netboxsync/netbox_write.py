@@ -8,6 +8,9 @@
   Diode can't delete.
 - A stack's virtual chassis master (D44): Diode matches a chassis by its
   master, so a new master after a failover would make it a second chassis.
+- A stack member's ports (D44): Diode puts a device in its chassis only after
+  creating it, so NetBox names its ports "1/..."; they're renumbered. Diode
+  can't rename an interface: it finds one by name.
 
 All use NETBOX_WRITE_TOKEN. Everything else goes through Diode.
 """
@@ -69,6 +72,8 @@ class CableWriter(Protocol):
 
 
 class PlaceholderWriter(Protocol):
+    def delete_cable(self, cable_id: int) -> None: ...
+
     def delete_device(self, device_id: int) -> None:
         """Delete a placeholder device (D41); one already gone is fine."""
         ...
@@ -77,6 +82,10 @@ class PlaceholderWriter(Protocol):
 class StackWriter(Protocol):
     def set_master(self, chassis_id: int, device_id: int) -> None:
         """Make a member device its virtual chassis's master (D44)."""
+        ...
+
+    def rename_interfaces(self, renames: dict[int, str]) -> None:
+        """Rename interfaces: id -> new name (D44)."""
         ...
 
 
@@ -169,6 +178,11 @@ class PynetboxWriter:
                 record.delete()
 
         self._call(f"deleting device #{device_id}", delete)
+
+    def rename_interfaces(self, renames: dict[int, str]) -> None:
+        updates = [{"id": i, "name": name} for i, name in renames.items()]
+        if updates:
+            self._call("renaming interfaces", lambda: self._api.dcim.interfaces.update(updates))
 
     def delete_cable(self, cable_id: int) -> None:
         def delete() -> None:

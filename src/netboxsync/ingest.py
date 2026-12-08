@@ -144,6 +144,14 @@ SLICES: list[Slice] = [
         stacks.verify_master,
         write=stacks.set_master,
     ),
+    # NetBox named new members' ports "1/..." (D44): renumbered through the API.
+    Slice(
+        "stack ports",
+        stacks.nothing,
+        stacks.checked_with_members,
+        stacks.verify_renumbered,
+        write=stacks.renumber_ports,
+    ),
     Slice("interfaces", interfaces.build, interfaces.check, _verify_interfaces),
     Slice("MAC addresses", macs.build, macs.check, _verify_macs),
     # NetBox only takes a primary MAC already assigned to the interface.
