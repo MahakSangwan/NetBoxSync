@@ -19,7 +19,7 @@ STATUS = NXOSVPCStatus(
     peer_status="peer-ok",
     keepalive_alive=True,
     keepalive_status="peer-alive",
-    peer_link=NXOSVPCPeerLink(port_channel="port-channel1", up=True),
+    peer_link=NXOSVPCPeerLink(port_channel="port-channel1", link_id=1, up=True),
     vpcs=(NXOSVPC(vpc_id=20, port_channel="port-channel10", up=True),),
 )
 FIELDS = [
@@ -72,7 +72,8 @@ def test_the_vpc_and_the_peer_link_are_on_their_port_channels() -> None:
     assert pc10.custom_fields["vpc_id"].integer == 20
     assert pc10.custom_fields["vpc_peer_link"].boolean is False
     assert pc1.custom_fields["vpc_peer_link"].boolean is True
-    assert "vpc_id" not in pc1.custom_fields
+    # The id `show vpc` prints for the peer-link.
+    assert pc1.custom_fields["vpc_id"].integer == 1
     # Not on the members of the vPC's port-channel (Mahak).
     assert "vpc_id" not in entities["Ethernet1/1"].custom_fields
 
@@ -140,7 +141,7 @@ def test_the_fields_are_read_back() -> None:
     planned = {p.name: p for p in interfaces.plan(inp)}
     records = [
         port(100, "port-channel10", vpc_id=20, vpc_peer_link=False),
-        port(100, "port-channel1", vpc_peer_link=False),  # wrong
+        port(100, "port-channel1", vpc_id=1, vpc_peer_link=False),  # wrong
     ]
     problems = interfaces._differences(
         [planned["port-channel10"], planned["port-channel1"]],

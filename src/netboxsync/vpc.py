@@ -6,7 +6,8 @@ plane, which vPC peers don't. So, written through Diode like `port_mode` (D40):
 - on the device, `vpc_domain` (integer) and `vpc_peer` (object: the peer
   device, found from the CDP/LLDP neighbour on the peer-link's ports);
 - on the interface a vPC is configured on (a port-channel, or a port),
-  `vpc_id` (integer); not on a port-channel's members (Mahak);
+  `vpc_id` (integer); not on a port-channel's members (Mahak); on the
+  peer-link, the id `show vpc` prints for it (Mahak);
 - on every port-channel, `vpc_peer_link` (boolean): true on the peer-link.
 
 Health, consistency, keepalive and role are left out: they change with the
@@ -69,6 +70,9 @@ def interface_values(inp: IngestInput, name: str) -> tuple[int | None, bool | No
         return None, None
     vpc_id = next((v.vpc_id for v in st.vpcs if v.port_channel == name), None)
     peer_link = st.peer_link.port_channel if st.peer_link else None
+    if name == peer_link and vpc_id is None:
+        # The id `show vpc` prints for the peer-link, as NX-OS shows it (Mahak).
+        vpc_id = st.peer_link.link_id
     return vpc_id, (name == peer_link) if _is_port_channel(name) else None
 
 
