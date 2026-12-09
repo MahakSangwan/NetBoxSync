@@ -54,6 +54,7 @@ from netboxsync.netbox import (
     NetBoxReader,
     Ref,
 )
+from netboxsync.snapshot import GetterStatus
 
 log = logging.getLogger(__name__)
 
@@ -152,11 +153,20 @@ def build(inp: IngestInput) -> list[Any]:
             manufacturer=manufacturer,
             parent=Platform(name=platform_family(inp), manufacturer=manufacturer),
         ),
-        custom_fields={CHASSIS_SERIAL_FIELD: CustomFieldValue(text=inp.serial)},
+        custom_fields={
+            CHASSIS_SERIAL_FIELD: CustomFieldValue(text=inp.serial),
+            **_vpc_domain(inp),
+        },
         tags=[TAG],
         **stack_fields(inp, inp.stack[0]) if inp.stack else {},
     )
     return [Entity(device=device)]
+
+
+def _vpc_domain(inp: IngestInput) -> dict[str, Any]:
+    from netboxsync import vpc  # vpc imports cables, which imports this module's users
+
+    return vpc.device_fields(inp)
 
 
 def stack_fields(inp: IngestInput, member: Any) -> dict[str, Any]:
@@ -472,6 +482,8 @@ def expected(inp: IngestInput) -> dict[str, Any]:
         "device_type": inp.device_type.model if inp.device_type else None,
         "platform": platform_name(inp),
     }
+    if inp.snapshot.status("vpc_status") is GetterStatus.OK:
+        fields["vpc_domain"] = inp.snapshot.get("vpc_status").domain_id
     if inp.stack:
         fields["virtual_chassis"] = facts.hostname
         fields["vc_position"] = inp.stack[0].number

@@ -266,6 +266,7 @@ def test_slices_run_in_order() -> None:
         "placeholder ports",
         "stale cables",
         "cables",
+        "vPC peer",
     ]
 
 

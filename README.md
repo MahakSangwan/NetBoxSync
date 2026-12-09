@@ -45,7 +45,7 @@ the library lacks or gets wrong, write a file in the library's format into
 `./device-types` (used by default when it exists) or another directory passed
 as `--local-types`; it wins over the library.
 
-NetBox needs two custom fields, created by hand once in **Customization >
+NetBox needs these custom fields, created by hand once in **Customization >
 Custom Fields**; `check` fails without them:
 
 - `chassis_serial`, object type Device, type Text, Unique (D18). Diode uses it
@@ -53,6 +53,13 @@ Custom Fields**; `check` fails without them:
 - `port_mode`, object type DCIM > Interface, type Text (D40). Each interface's
   mode as the device reports it (`access`, `trunk`, `fex-fabric`, `routed`,
   ...), which NetBox's 802.1Q mode can't hold for routed or fabric ports.
+- For NX-OS vPC (D45), needed once a device has vPC:
+  - `vpc_domain`, object type Device, type Integer;
+  - `vpc_peer`, object type Device, type Object, related object type Device;
+  - `vpc_id`, object type DCIM > Interface, type Integer: on the port-channel
+    (or port) a vPC is configured on;
+  - `vpc_peer_link`, object type DCIM > Interface, type Boolean: true on the
+    peer-link, false on the other port-channels.
 
 Run-wide settings go in `netboxsync.yaml` in the directory you run from
 (D42), next to `./device-types`; without it the defaults apply. `check` and

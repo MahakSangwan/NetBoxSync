@@ -82,6 +82,9 @@ class Planned:
     clear_lag: bool = False
     #: For the `port_mode` custom field; None keeps NetBox's (D40).
     port_mode: str | None = None
+    #: vPC custom fields (D45); None: not sent.
+    vpc_id: int | None = None
+    vpc_peer_link: bool | None = None
 
 
 def fex_template_name(template: str, fex_id: int) -> str | None:
@@ -142,6 +145,11 @@ def plan(inp: IngestInput) -> list[Planned]:
     in_netbox = view.current_lags if view and lags_collected(inp) else {}
     modes = port_modes(inp)
 
+    def vpc_values(name: str) -> tuple[int | None, bool | None]:
+        from netboxsync import vpc  # vpc uses this module
+
+        return vpc.interface_values(inp, name)
+
     def kind(name: str) -> tuple[str | None, str]:
         if "." in name:
             return VIRTUAL, "sub-interface"
@@ -170,9 +178,20 @@ def plan(inp: IngestInput) -> list[Planned]:
                 lag=members.get(iface.name),
                 clear_lag=iface.name in in_netbox and iface.name not in members,
                 port_mode=_port_mode(iface.name, modes),
+                vpc_id=vpc_values(iface.name)[0],
+                vpc_peer_link=vpc_values(iface.name)[1],
             )
         )
     return planned
+
+
+def _custom_fields(p: Planned) -> dict[str, Any]:
+    from netboxsync import vpc
+
+    fields: dict[str, Any] = vpc.interface_fields(p.vpc_id, p.vpc_peer_link)
+    if p.port_mode:
+        fields[PORT_MODE_FIELD] = CustomFieldValue(text=p.port_mode)
+    return fields
 
 
 def build(inp: IngestInput) -> list[Any]:
@@ -208,9 +227,7 @@ def build(inp: IngestInput) -> list[Any]:
                 parent=parent(p.parent) if p.parent else None,
                 lag=lag(p),
                 tags=[TAG],
-                custom_fields=(
-                    {PORT_MODE_FIELD: CustomFieldValue(text=p.port_mode)} if p.port_mode else None
-                ),
+                custom_fields=_custom_fields(p) or None,
             )
         )
         for p in planned
@@ -368,6 +385,10 @@ def _differences(planned: list[Planned], found: list[InterfaceRecord]) -> list[s
             expected["lag"] = p.lag
         if p.port_mode is not None:
             expected["port_mode"] = p.port_mode
+        if p.vpc_id is not None:
+            expected["vpc_id"] = p.vpc_id
+        if p.vpc_peer_link is not None:
+            expected["vpc_peer_link"] = p.vpc_peer_link
         for key, want in expected.items():
             if getattr(i, key) != want:
                 problems.append(

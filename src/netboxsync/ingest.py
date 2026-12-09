@@ -14,7 +14,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from netboxsync import addresses, cables, devices, interfaces, macs, stacks, vlans
+from netboxsync import addresses, cables, devices, interfaces, macs, stacks, vlans, vpc
 from netboxsync.config import DeviceFile
 from netboxsync.inputs import FEXType, IngestInput, InterfaceView
 from netboxsync.netbox import CheckReport, DeviceTypeRecord, NetBoxReader
@@ -111,6 +111,10 @@ def _verify_placeholder_ports(inp: IngestInput, reader: NetBoxReader, timeout: f
     return cables.verify_placeholder_ports(inp, reader, timeout=timeout)
 
 
+def _verify_vpc_peer(inp: IngestInput, reader: NetBoxReader, timeout: float) -> list[str]:
+    return vpc.verify_peer(inp, reader, timeout=timeout)
+
+
 def _verify_cables(inp: IngestInput, reader: NetBoxReader, timeout: float) -> list[str]:
     return cables.verify(inp, reader, timeout=timeout)
 
@@ -193,6 +197,8 @@ SLICES: list[Slice] = [
         write=cables.remove_stale,
     ),
     Slice("cables", cables.build, cables.check, _verify_cables),
+    # After the cables slices: the peer may be a placeholder they create (D45).
+    Slice("vPC peer", vpc.build_peer, vpc.check, _verify_vpc_peer),
 ]
 
 

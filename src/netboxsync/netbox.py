@@ -30,6 +30,11 @@ NETBOX_CA_FILE_ENV = "NETBOX_CA_FILE"
 CHASSIS_SERIAL_FIELD = "chassis_serial"
 #: The interface's mode as the device reports it (D40).
 PORT_MODE_FIELD = "port_mode"
+#: vPC (D45): the device's domain and peer; an interface's vPC and peer-link.
+VPC_DOMAIN_FIELD = "vpc_domain"
+VPC_PEER_FIELD = "vpc_peer"
+VPC_ID_FIELD = "vpc_id"
+VPC_PEER_LINK_FIELD = "vpc_peer_link"
 #: Host addresses looked up per request.
 ADDRESS_BATCH = 50
 
@@ -89,6 +94,9 @@ class DeviceRecord:
     #: Its virtual chassis (by name) and position in it (D44).
     virtual_chassis: str | None = None
     vc_position: int | None = None
+    #: vPC custom fields (D45); the peer by name.
+    vpc_domain: int | None = None
+    vpc_peer: str | None = None
     primary_ip4: str | None = None
     primary_ip6: str | None = None
 
@@ -127,6 +135,9 @@ class InterfaceRecord:
     tagged_vlans: tuple[int, ...] = ()
     #: The `port_mode` custom field (D40).
     port_mode: str | None = None
+    #: vPC custom fields (D45).
+    vpc_id: int | None = None
+    vpc_peer_link: bool | None = None
     #: Its cable, and the (device, interface) at the cable's other end, or
     #: at the end of the path through any patch panels (D41).
     cable_id: int | None = None
@@ -525,6 +536,8 @@ def _device(data: dict[str, Any]) -> DeviceRecord:
         description=data.get("description") or "",
         virtual_chassis=_nested(data.get("virtual_chassis")),
         vc_position=data.get("vc_position"),
+        vpc_domain=(data.get("custom_fields") or {}).get(VPC_DOMAIN_FIELD),
+        vpc_peer=_nested((data.get("custom_fields") or {}).get(VPC_PEER_FIELD)),
     )
 
 
@@ -560,6 +573,8 @@ def _interface(data: dict[str, Any]) -> InterfaceRecord:
         untagged_vlan=_nested(data.get("untagged_vlan"), "vid"),
         tagged_vlans=tuple(sorted(v["vid"] for v in data.get("tagged_vlans") or [])),
         port_mode=(data.get("custom_fields") or {}).get(PORT_MODE_FIELD) or None,
+        vpc_id=(data.get("custom_fields") or {}).get(VPC_ID_FIELD),
+        vpc_peer_link=(data.get("custom_fields") or {}).get(VPC_PEER_LINK_FIELD),
         cable_id=_nested(data.get("cable"), "id"),
         link_peer=_far_interface(data.get("link_peers_type"), data.get("link_peers")),
         connected=_far_interface(
