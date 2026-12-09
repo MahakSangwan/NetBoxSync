@@ -174,6 +174,7 @@ def import_types(
     writer: NetBoxWriter | None,
     *,
     optional: Collection[tuple[str, str]] = (),
+    short_models: Mapping[tuple[str, str], str] | None = None,
 ) -> ImportReport:
     """Import each (manufacturer, part number) NetBox doesn't have yet.
 
@@ -181,17 +182,25 @@ def import_types(
     and warnings; empty for a part number asked for by hand. With `writer`
     None nothing is written: the report says what would be. An `optional`
     one the library can't give is skipped, not an error: only placeholders
-    want it, and they fall back to a generic type (D41).
+    want it, and they fall back to a generic type (D41). `short_models` maps
+    one to the device's `show version` model where that's shorter (no
+    licence suffix): a type NetBox has under that part number is used, as
+    ingest's check finds it too, not imported again.
     """
     report = ImportReport()
     for (manufacturer, part_number), devices in sorted(wanted.items()):
         what = f"{manufacturer} {part_number}"
         who = _used_by(devices)
-        existing = [
-            t
-            for t in reader.device_types(part_number=part_number)
-            if t.manufacturer == manufacturer and t.part_number == part_number
-        ]
+        short = (short_models or {}).get((manufacturer, part_number))
+        existing: list[Any] = []
+        for pn in dict.fromkeys(p for p in (part_number, short) if p):
+            existing = [
+                t
+                for t in reader.device_types(part_number=pn)
+                if t.manufacturer == manufacturer and t.part_number == pn
+            ]
+            if existing:
+                break
         if len(existing) > 1:
             report.errors.append(
                 f"{what}: NetBox has {len(existing)} device types with this part number ("
@@ -202,6 +211,12 @@ def import_types(
         if existing:
             t = existing[0]
             report.skipped.append(f"{what}: already in NetBox as #{t.id} {t.model!r}")
+            if t.part_number != part_number:
+                report.warnings.append(
+                    f"{what}: NetBox's #{t.id} {t.model!r} has part number "
+                    f"{t.part_number!r} (show version's model), used as is; set it to "
+                    f"{part_number!r} in NetBox{who}"
+                )
             _rename_for_stacks(t.id, what, reader, writer, report)
             if t.interface_template_count == 0:
                 report.warnings.append(

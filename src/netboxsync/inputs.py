@@ -53,6 +53,18 @@ def model_of(snapshot: Snapshot) -> str:
     return str(facts.model)
 
 
+def short_model(snapshot: Snapshot) -> str | None:
+    """`show version`'s model where it's the product ID less its licence
+    suffix ("WS-C3560E-48PD" for "WS-C3560E-48PD-S"): types imported before
+    the model came from the inventory have it as their part number. None
+    otherwise; in a stack it may be another switch's model (D44)."""
+    facts_model = str(snapshot.get("facts").model or "")
+    model = model_of(snapshot)
+    if facts_model and model != facts_model and model.startswith(facts_model + "-"):
+        return facts_model
+    return None
+
+
 @dataclass(frozen=True)
 class FEXType:
     """A FEX attached to the device, and its type in NetBox (D30)."""

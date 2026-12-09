@@ -163,6 +163,37 @@ def test_import_writes_the_type_and_its_templates() -> None:
     ]
 
 
+def test_a_type_netbox_has_under_the_show_version_model_is_used() -> None:
+    from tests.test_netbox_check import FakeNetBox
+
+    short = DeviceTypeRecord(
+        55,
+        "Catalyst 3560E-48PD",
+        "Cisco",
+        1.0,
+        True,
+        part_number="WS-C3560E-48PD",
+        interface_template_count=52,
+    )
+    reader = FakeNetBox({}, device_types=[short])
+    writer = FakeWriter()
+    report = import_types(
+        {("Cisco", "WS-C3560E-48PD-S"): ["MK-POE"]},
+        Source(),
+        reader,
+        writer,
+        short_models={("Cisco", "WS-C3560E-48PD-S"): "WS-C3560E-48PD"},
+    )
+    assert report.ok
+    assert writer.types == {}
+    assert report.skipped == [
+        "Cisco WS-C3560E-48PD-S: already in NetBox as #55 'Catalyst 3560E-48PD'"
+    ]
+    assert "set it to 'WS-C3560E-48PD-S' in NetBox" in report.warnings[0]
+    # Without the fallback it's looked for in the library, and missing.
+    assert not import_types({("Cisco", "WS-C3560E-48PD-S"): []}, Source(), reader, None).ok
+
+
 def test_a_type_netbox_has_gets_its_templates_renamed_for_stacks() -> None:
     from tests.test_netbox_check import FakeNetBox
 

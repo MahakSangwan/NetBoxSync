@@ -45,7 +45,7 @@ from netboxlabs.diode.sdk.ingester import (
 
 from netboxsync.config import Creatable, DeviceFile
 from netboxsync.diode import TAG
-from netboxsync.inputs import IngestInput
+from netboxsync.inputs import IngestInput, short_model
 from netboxsync.netbox import (
     CHASSIS_SERIAL_FIELD,
     CheckReport,
@@ -225,7 +225,7 @@ def netbox_device_types(inp: IngestInput, reader: NetBoxReader) -> list[DeviceTy
     shorter `show version` model as its part number: it's found by that too.
     """
     vendor = inp.facts.vendor
-    for part_number in dict.fromkeys((inp.model, inp.facts.model)):
+    for part_number in dict.fromkeys(p for p in (inp.model, short_model(inp.snapshot)) if p):
         found = [
             t
             for t in reader.device_types(part_number=part_number)

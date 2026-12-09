@@ -124,6 +124,11 @@ def test_a_type_with_the_older_shorter_part_number_is_still_found() -> None:
     assert inp.model == "N9K-C93180YC-EX-X"
     reader = FakeNetBox({}, device_types=[NEXUS])  # part number N9K-C93180YC-EX
     assert devices.netbox_device_types(inp, reader) == [NEXUS]
+    # import-types uses the same fallback, so it doesn't look in the library.
+    from netboxsync import cli
+
+    vendor = snap.get("facts").vendor
+    assert cli.short_models({"sw": snap}) == {(vendor, "N9K-C93180YC-EX-X"): "N9K-C93180YC-EX"}
     report = CheckReport()
     devices._check_device_type(inp, reader, report)
     assert report.ok

@@ -24,7 +24,7 @@ from netboxsync.device_types import import_types
 from netboxsync.diode import DryRunIngester, IngestError, connect, new_run_id, send
 from netboxsync.drivers import DRIVERS
 from netboxsync.ingest import check_snapshot, resolve
-from netboxsync.inputs import IngestInput, model_of, stack_members
+from netboxsync.inputs import IngestInput, model_of, short_model, stack_members
 from netboxsync.library import Library, LibraryError, TypeSource, load_local_types
 from netboxsync.netbox import (
     CheckReport,
@@ -385,6 +385,17 @@ def wanted_types(snapshots: Mapping[str, Snapshot]) -> dict[tuple[str, str], lis
     return wanted
 
 
+def short_models(snapshots: Mapping[str, Snapshot]) -> dict[tuple[str, str], str]:
+    """(manufacturer, part number) -> `show version`'s model, where it differs
+    (IOS leaves off the licence suffix): a type already in NetBox under it is
+    used rather than imported (D29)."""
+    found = {}
+    for snapshot in snapshots.values():
+        if short := short_model(snapshot):
+            found[(snapshot.get("facts").vendor, model_of(snapshot))] = short
+    return found
+
+
 def neighbour_types(
     snapshots: Mapping[str, Snapshot], wanted: Mapping[tuple[str, str], list[str]]
 ) -> tuple[dict[tuple[str, str], list[str]], set[tuple[str, str]]]:
@@ -423,13 +434,16 @@ def _run_import(
     wanted: dict[tuple[str, str], list[str]],
     reader: NetBoxReader,
     optional: set[tuple[str, str]] | None = None,
+    short: Mapping[tuple[str, str], str] | None = None,
 ) -> bool:
     """Import what NetBox lacks; logs the outcome and returns whether it worked."""
     local_dir = _local_types_dir(args)
     local = load_local_types(local_dir) if local_dir else []
     source = TypeSource(Library(args.library_ref, cache_dir=args.library_cache), local)
     writer = None if args.dry_run else PynetboxWriter.from_env()
-    report = import_types(wanted, source, reader, writer, optional=optional or set())
+    report = import_types(
+        wanted, source, reader, writer, optional=optional or set(), short_models=short
+    )
     for line in report.skipped:
         log.info("%s", line)
     for line in report.imported:
@@ -450,6 +464,7 @@ def _import_types(args: argparse.Namespace) -> int:
         raise ConfigError("give device files or --part-number, not both")
     missing = False
     optional: set[tuple[str, str]] = set()
+    short: dict[tuple[str, str], str] = {}
     if args.part_number:
         wanted: dict[tuple[str, str], list[str]] = {
             (args.manufacturer, pn): [] for pn in args.part_number
@@ -464,6 +479,7 @@ def _import_types(args: argparse.Namespace) -> int:
                 log.error("%s: %s; collect it first", label, exc)
                 missing = True
         wanted, optional = neighbour_types(snapshots, wanted_types(snapshots))
+        short = short_models(snapshots)
     else:
         if not args.snapshot_dir.is_dir():
             raise ConfigError(
@@ -471,11 +487,12 @@ def _import_types(args: argparse.Namespace) -> int:
             )
         latest = _latest_snapshots(args.snapshot_dir)
         wanted, optional = neighbour_types(latest, wanted_types(latest))
+        short = short_models(latest)
         if not wanted:
             raise ConfigError(
                 f"{args.snapshot_dir}: no snapshots; collect first, or use --part-number"
             )
-    ok = _run_import(args, wanted, PynetboxReader.from_env(), optional) if wanted else True
+    ok = _run_import(args, wanted, PynetboxReader.from_env(), optional, short) if wanted else True
     return EXIT_OK if ok and not missing else EXIT_FAILED
 
 
@@ -641,7 +658,7 @@ def _run_ingest(args: argparse.Namespace, runs: list[DeviceRun]) -> None:
         snapshots = {r.label: r.snapshot for r in ready if r.snapshot is not None}
         try:
             wanted, optional = neighbour_types(snapshots, wanted_types(snapshots))
-            _run_import(args, wanted, reader, optional)
+            _run_import(args, wanted, reader, optional, short_models(snapshots))
         except (LibraryError, NetBoxError, ConfigError) as exc:
             # A device whose type is still missing fails its own check (D36).
             log.error("import-types failed: %s", exc)

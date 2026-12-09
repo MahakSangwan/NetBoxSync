@@ -440,3 +440,8 @@ def test_macs_switchports_and_cables_name_the_member() -> None:
     assert macs._interface(inp, "GigabitEthernet1/0/48").device.name == "SW3"
     assert vlans.build_ports(inp) == []  # no switchports collected here
     assert inp.device_for("Port-channel1") == "SW3"
+
+
+def test_a_stacks_show_version_model_is_not_a_fallback() -> None:
+    # Facts say the master's WS-C3750-24TS; switch 1 is a WS-C3750-48TS-S.
+    assert cli.short_models({"sw3": stack_snapshot()}) == {}
