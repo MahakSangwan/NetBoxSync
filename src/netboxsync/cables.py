@@ -431,7 +431,9 @@ def plan(inp: IngestInput) -> CablePlan:
             far = matches[0]
             port = _find_port(far, n.port)
             if port is not None:
-                link = Link(n.local, far.record.name, far.record.site, port.name, n.protocol)
+                # A stack's port is on the member that has it (D44).
+                holder = far.owner(port.name)
+                link = Link(n.local, holder.name, holder.site, port.name, n.protocol)
                 wanted.append((link, port))
             elif is_placeholder(far.record):
                 name = _placeholder_port(n)
@@ -501,6 +503,27 @@ def plan(inp: IngestInput) -> CablePlan:
     return result
 
 
+def _far_device(device: DeviceRecord, reader: NetBoxReader) -> FarDevice:
+    """A neighbour's NetBox device with its ports; a stack's span its members (D44).
+
+    Other switches see a stack under its hostname, with ports like Gi2/0/48 that
+    are on member `<hostname>:2`. Where two members have a port of the same name
+    (each switch's management port), the device's own is kept.
+    """
+    interfaces = {i.name: i for i in reader.interfaces(device.id)}
+    owners: dict[str, DeviceRecord] = {}
+    chassis = reader.virtual_chassis(device.virtual_chassis) if device.virtual_chassis else []
+    if len(chassis) == 1:
+        for member in reader.devices(virtual_chassis_id=chassis[0].id):
+            if member.id == device.id:
+                continue
+            for i in reader.interfaces(member.id):
+                if i.name not in interfaces:
+                    interfaces[i.name] = i
+                    owners[i.name] = member
+    return FarDevice(device, interfaces, owners)
+
+
 def lookup(name: str, reader: NetBoxReader, domains: tuple[str, ...]) -> list[DeviceRecord]:
     """The NetBox devices a hostname may be (`match`), in any site."""
     return match(name.lower(), candidates(name, reader, domains), domains)
@@ -535,9 +558,7 @@ def resolve(
         records = reader.devices(chassis_serial=n.serial) if n.serial else []
         if len(records) != 1:
             records = lookup(n.name, reader, inp.domains)
-        devices[n.name] = tuple(
-            FarDevice(d, {i.name: i for i in reader.interfaces(d.id)}) for d in records
-        )
+        devices[n.name] = tuple(_far_device(d, reader) for d in records)
         part = part_number(n.platform)
         if not records and part and part not in types:
             typed = [

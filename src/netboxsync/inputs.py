@@ -92,6 +92,12 @@ class FarDevice:
 
     record: DeviceRecord
     interfaces: Mapping[str, InterfaceRecord] = field(default_factory=dict)
+    #: For a stack: the member device holding each port, when it isn't
+    #: `record` (D44).
+    owners: Mapping[str, DeviceRecord] = field(default_factory=dict)
+
+    def owner(self, port: str) -> DeviceRecord:
+        return self.owners.get(port, self.record)
 
 
 @dataclass(frozen=True)

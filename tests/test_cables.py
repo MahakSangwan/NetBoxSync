@@ -639,3 +639,57 @@ def test_verify_placeholders_and_their_ports() -> None:
     assert cables.verify_placeholder_ports(inp, r, timeout=0) == [
         "placeholder 'acc-9' has no port 'GigabitEthernet1/0/48'"
     ]
+
+
+# -- a stack as the neighbour (D44 slice 4) ----------------------------------------
+
+
+def test_a_stacks_far_port_is_on_the_member_that_has_it() -> None:
+    from netboxsync.netbox import VirtualChassisRecord
+
+    head = replace(far(400, "STACK-1"), virtual_chassis="STACK-1", vc_position=1)
+    two = replace(far(402, "STACK-1:2"), virtual_chassis="STACK-1", vc_position=2)
+    r = reader(
+        others=[head, two],
+        ports={
+            400: [port(400, "GigabitEthernet1/0/48"), port(400, "FastEthernet0")],
+            402: [port(402, "GigabitEthernet2/0/48"), port(402, "FastEthernet0")],
+        },
+    )
+    r.chassis = [VirtualChassisRecord(9, "STACK-1", 400, "STACK-1")]
+    inp = resolved(
+        snap(
+            nb("Ethernet1/1", "STACK-1.company.com", "Gi2/0/48"),
+            nb("Ethernet1/2", "STACK-1.company.com", "Gi1/0/48"),
+            nb("mgmt0", "STACK-1.company.com", "Fa0"),
+        ),
+        r,
+    )
+    p = cables.plan(inp)
+    assert sorted(str(link) for link in p.links) == [
+        "Ethernet1/1 <-> STACK-1:2 GigabitEthernet2/0/48",
+        "Ethernet1/2 <-> STACK-1 GigabitEthernet1/0/48",
+        # Each member has a FastEthernet0: the stack's own name's is used.
+        "mgmt0 <-> STACK-1 FastEthernet0",
+    ]
+    assert p.unknown_ports == []
+    entity = next(
+        e
+        for e in cables.build(inp)
+        if e.cable.a_terminations[0].object_interface.name == "Ethernet1/1"
+    )
+    assert entity.cable.b_terminations[0].object_interface.device.name == "STACK-1:2"
+
+
+def test_a_cable_netbox_has_to_a_member_port_is_left_alone() -> None:
+    from netboxsync.netbox import VirtualChassisRecord
+
+    head = replace(far(400, "STACK-1"), virtual_chassis="STACK-1", vc_position=1)
+    two = replace(far(402, "STACK-1:2"), virtual_chassis="STACK-1", vc_position=2)
+    ours = [port(100, "Ethernet1/1", cable_id=7, link_peer=("STACK-1:2", "GigabitEthernet2/0/48"))]
+    member_port = port(402, "GigabitEthernet2/0/48", cable_id=7, link_peer=(ME, "Ethernet1/1"))
+    r = reader(ours, others=[head, two], ports={400: [], 402: [member_port]})
+    r.chassis = [VirtualChassisRecord(9, "STACK-1", 400, "STACK-1")]
+    inp = resolved(snap(nb("Ethernet1/1", "STACK-1", "Gi2/0/48")), r)
+    p = cables.plan(inp)
+    assert (p.links, p.removals, len(p.agreeing)) == ([], [], 1)
