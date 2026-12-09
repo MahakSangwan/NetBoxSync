@@ -139,6 +139,18 @@ def test_same_address_twice_on_the_device() -> None:
     assert "address 10.0.0.5 (global) is on 2 interfaces of this device" in report.errors[0]
 
 
+def test_ipv4_link_local_is_left_out_even_when_repeated() -> None:
+    addrs = [
+        IPAddress(interface="mgmt0", address=IPv4Interface("10.0.0.5/24")),
+        IPAddress(interface="Tunnel1", address=IPv4Interface("169.254.1.1/16")),
+        IPAddress(interface="Tunnel2", address=IPv4Interface("169.254.1.1/16")),
+    ]
+    inp = make_input(snapshot(addrs))
+    assert [a.address for a in addresses.plan(inp)] == ["10.0.0.5/24"]
+    report = run_check(inp)
+    assert not any("169.254" in e for e in report.errors)
+
+
 def test_address_on_an_interface_the_device_did_not_list() -> None:
     addrs = [IPAddress(interface="Loopback9", address=IPv4Interface("10.9.9.9/32"))]
     report = run_check(make_input(snapshot(addrs), management_interface="Loopback9"))

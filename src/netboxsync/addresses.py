@@ -5,8 +5,10 @@ are one per name, shared by every device (a VRF without an RD is matched by
 name), and NX-OS's `default` VRF is NetBox's global table. They're sent in
 a slice of their own, before the addresses, with `enforce_unique` off: a
 shared address (D33) would be refused in a VRF that enforces unique space. IOS secondary
-addresses get role `secondary`. IPv6 link-local addresses are left out: they
-aren't routable, and a hand-set fe80::1 repeats on every interface.
+addresses get role `secondary`. Link-local addresses, IPv6 fe80::/10 and IPv4
+169.254.0.0/16, are left out: they aren't routable, and they repeat, a
+hand-set fe80::1 on every interface, a 169.254 address on several tunnels
+(D47).
 
 Diode identifies an address by host address and VRF alone, so an address
 another device already has would be moved off it. Such an address is shared
@@ -87,7 +89,7 @@ def plan(inp: IngestInput) -> list[PlannedAddress]:
         return []
     planned = []
     for a in inp.snapshot.get("ip_addresses"):
-        if a.address.version == 6 and a.address.ip.is_link_local:
+        if a.address.ip.is_link_local:  # fe80::/10 and 169.254.0.0/16 (D47)
             continue
         planned.append(
             PlannedAddress(
