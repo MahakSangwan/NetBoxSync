@@ -33,4 +33,4 @@ def test_facts_is_collected_first(name: str) -> None:
 
 
 def test_sdk_version_is_pinned_release() -> None:
-    assert sdk_version(DRIVERS["cisco-ios"]) == sdk_version(DRIVERS["cisco-nxos"]) == "0.1.2"
+    assert sdk_version(DRIVERS["cisco-ios"]) == sdk_version(DRIVERS["cisco-nxos"]) == "0.1.3"

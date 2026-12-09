@@ -59,7 +59,10 @@ Custom Fields**; `check` fails without them:
   - `vpc_id`, object type DCIM > Interface, type Integer: on the port-channel
     (or port) a vPC is configured on;
   - `vpc_peer_link`, object type DCIM > Interface, type Boolean: true on the
-    peer-link, false on the other port-channels.
+    peer-link, false on the other port-channels;
+  - `vpc_peer_keepalive`, object type DCIM > Interface, type Boolean (D46):
+    true on the interface the peer-keepalive is received on, set only while
+    the keepalive is alive.
 
 Run-wide settings go in `netboxsync.yaml` in the directory you run from
 (D42), next to `./device-types`; without it the defaults apply. `check` and

@@ -76,7 +76,7 @@ def test_collects_every_getter_and_closes() -> None:
     assert snap.status("vpc_status") is GetterStatus.NOT_SUPPORTED
     assert snap.getters["vpc_status"].error == "vPC off"
     assert snap.session_log == "session_logs/psm.example.net_x.log"
-    assert snap.sdk_version == "0.1.2"
+    assert snap.sdk_version == "0.1.3"
     assert device.closed
 
 

@@ -85,6 +85,7 @@ class Planned:
     #: vPC custom fields (D45); None: not sent.
     vpc_id: int | None = None
     vpc_peer_link: bool | None = None
+    vpc_peer_keepalive: bool | None = None
 
 
 def fex_template_name(template: str, fex_id: int) -> str | None:
@@ -145,7 +146,7 @@ def plan(inp: IngestInput) -> list[Planned]:
     in_netbox = view.current_lags if view and lags_collected(inp) else {}
     modes = port_modes(inp)
 
-    def vpc_values(name: str) -> tuple[int | None, bool | None]:
+    def vpc_values(name: str) -> tuple[int | None, bool | None, bool | None]:
         from netboxsync import vpc  # vpc uses this module
 
         return vpc.interface_values(inp, name)
@@ -180,6 +181,7 @@ def plan(inp: IngestInput) -> list[Planned]:
                 port_mode=_port_mode(iface.name, modes),
                 vpc_id=vpc_values(iface.name)[0],
                 vpc_peer_link=vpc_values(iface.name)[1],
+                vpc_peer_keepalive=vpc_values(iface.name)[2],
             )
         )
     return planned
@@ -188,7 +190,7 @@ def plan(inp: IngestInput) -> list[Planned]:
 def _custom_fields(p: Planned) -> dict[str, Any]:
     from netboxsync import vpc
 
-    fields: dict[str, Any] = vpc.interface_fields(p.vpc_id, p.vpc_peer_link)
+    fields: dict[str, Any] = vpc.interface_fields(p.vpc_id, p.vpc_peer_link, p.vpc_peer_keepalive)
     if p.port_mode:
         fields[PORT_MODE_FIELD] = CustomFieldValue(text=p.port_mode)
     return fields
@@ -389,6 +391,8 @@ def _differences(planned: list[Planned], found: list[InterfaceRecord]) -> list[s
             expected["vpc_id"] = p.vpc_id
         if p.vpc_peer_link is not None:
             expected["vpc_peer_link"] = p.vpc_peer_link
+        if p.vpc_peer_keepalive is not None:
+            expected["vpc_peer_keepalive"] = p.vpc_peer_keepalive
         for key, want in expected.items():
             if getattr(i, key) != want:
                 problems.append(

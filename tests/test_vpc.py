@@ -1,9 +1,10 @@
 """vPC as custom fields (D45)."""
 
 from dataclasses import replace
+from ipaddress import IPv4Address
 from typing import Any
 
-from netsdk.cisco.nxos import NXOSVPC, NXOSVPCPeerLink, NXOSVPCStatus
+from netsdk.cisco.nxos import NXOSVPC, NXOSVPCPeerKeepalive, NXOSVPCPeerLink, NXOSVPCStatus
 
 from netboxsync import devices, ingest, interfaces, vpc
 from netboxsync.netbox import CheckReport, CustomFieldRecord
@@ -12,6 +13,12 @@ from tests.conftest import device_file
 from tests.test_cables import SW2, SW2_PORTS, nb, port, reader
 from tests.test_interfaces import DEVICE_INTERFACES, iface, port_channel, snapshot
 
+KEEPALIVE = NXOSVPCPeerKeepalive(
+    destination=IPv4Address("192.0.2.2"),
+    vrf="management",
+    send_interface="mgmt0",
+    receive_interface="mgmt0",
+)
 STATUS = NXOSVPCStatus(
     domain_id=10,
     role="primary",
@@ -21,12 +28,14 @@ STATUS = NXOSVPCStatus(
     keepalive_status="peer-alive",
     peer_link=NXOSVPCPeerLink(port_channel="port-channel1", up=True),
     vpcs=(NXOSVPC(vpc_id=20, port_channel="port-channel10", up=True),),
+    peer_keepalive=KEEPALIVE,
 )
 FIELDS = [
     CustomFieldRecord("vpc_domain", frozenset({"dcim.device"}), "integer", False),
     CustomFieldRecord("vpc_peer", frozenset({"dcim.device"}), "object", False),
     CustomFieldRecord("vpc_id", frozenset({"dcim.interface"}), "integer", False),
     CustomFieldRecord("vpc_peer_link", frozenset({"dcim.interface"}), "boolean", False),
+    CustomFieldRecord("vpc_peer_keepalive", frozenset({"dcim.interface"}), "boolean", False),
 ]
 
 
@@ -139,7 +148,7 @@ def test_the_fields_are_read_back() -> None:
     inp, r = resolved()
     planned = {p.name: p for p in interfaces.plan(inp)}
     records = [
-        port(100, "port-channel10", vpc_id=20, vpc_peer_link=False),
+        port(100, "port-channel10", vpc_id=20, vpc_peer_link=False, vpc_peer_keepalive=False),
         port(100, "port-channel1", vpc_peer_link=False),  # wrong
     ]
     problems = interfaces._differences(
@@ -150,6 +159,64 @@ def test_the_fields_are_read_back() -> None:
     assert not any("port-channel10' vpc" in p for p in problems)
     r.device_list[0] = replace(r.device_list[0], vpc_peer=SW2.name)
     assert vpc.verify_peer(inp, r, timeout=0) == []
+
+
+def test_the_keepalive_is_marked_on_its_receive_interface() -> None:
+    inp, r = resolved()
+    entities = {e.interface.name: e.interface for e in interfaces.build(inp)}
+    assert entities["mgmt0"].custom_fields["vpc_peer_keepalive"].boolean is True
+    assert entities["Ethernet1/1"].custom_fields["vpc_peer_keepalive"].boolean is False
+    assert entities["port-channel1"].custom_fields["vpc_peer_keepalive"].boolean is False
+    report = CheckReport()
+    vpc.check(inp, r, report)
+    assert "vPC peer-keepalive: received on mgmt0 (D46)" in report.updates
+    assert not report.errors
+
+
+def _down(**changes: Any) -> NXOSVPCStatus:
+    return STATUS.model_copy(update=changes)
+
+
+def test_a_keepalive_that_is_down_leaves_netbox_as_it_is() -> None:
+    inp, r = resolved(vpc_snapshot(_down(keepalive_alive=False, keepalive_status="peer-not-alive")))
+    for e in interfaces.build(inp):
+        assert "vpc_peer_keepalive" not in e.interface.custom_fields
+    report = CheckReport()
+    vpc.check(inp, r, report)
+    assert (
+        "vPC peer-keepalive to 192.0.2.2 is 'peer-not-alive': "
+        "vpc_peer_keepalive left as it is in NetBox (D46)"
+    ) in report.warnings
+
+
+def test_no_receive_interface_or_none_configured_sends_nothing() -> None:
+    no_interface = KEEPALIVE.model_copy(update={"receive_interface": None})
+    for status in (_down(peer_keepalive=no_interface), _down(peer_keepalive=None)):
+        inp, r = resolved(vpc_snapshot(status))
+        assert vpc.keepalive_interface(inp) is None
+        for e in interfaces.build(inp):
+            assert "vpc_peer_keepalive" not in e.interface.custom_fields
+        report = CheckReport()
+        vpc.check(inp, r, report)
+        assert any("peer-keepalive" in w for w in report.warnings)
+
+
+def test_a_receive_interface_the_device_does_not_list_is_warned_about() -> None:
+    elsewhere = KEEPALIVE.model_copy(update={"receive_interface": "Ethernet1/48"})
+    inp, r = resolved(vpc_snapshot(_down(peer_keepalive=elsewhere)))
+    report = CheckReport()
+    vpc.check(inp, r, report)
+    assert any("'Ethernet1/48', which isn't among" in w for w in report.warnings)
+
+
+def test_the_keepalive_field_is_read_back() -> None:
+    inp, _ = resolved()
+    planned = {p.name: p for p in interfaces.plan(inp)}
+    rec = port(100, "mgmt0", vpc_peer_keepalive=False)
+    problems = interfaces._differences(
+        [planned["mgmt0"]], [replace(rec, type=planned["mgmt0"].type or rec.type)]
+    )
+    assert "interface 'mgmt0' vpc_peer_keepalive is False, expected True" in problems
 
 
 _ = SW2_PORTS

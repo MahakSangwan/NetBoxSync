@@ -7,10 +7,12 @@ plane, which vPC peers don't. So, written through Diode like `port_mode` (D40):
   device, found from the CDP/LLDP neighbour on the peer-link's ports);
 - on the interface a vPC is configured on (a port-channel, or a port),
   `vpc_id` (integer); not on a port-channel's members (Mahak);
-- on every port-channel, `vpc_peer_link` (boolean): true on the peer-link.
+- on every port-channel, `vpc_peer_link` (boolean): true on the peer-link;
+- on every interface, `vpc_peer_keepalive` (boolean): true on the one the
+  peer-keepalive is received on, sent only while the keepalive is alive (D46).
 
-Health, consistency, keepalive and role are left out: they change with the
-state of the pair (D25). Priority comes once the SDK collects it (Mahak).
+Health, consistency and role are left out: they change with the state of the
+pair (D25). Priority comes once the SDK collects it (Mahak).
 """
 
 import time
@@ -28,6 +30,7 @@ from netboxsync.netbox import (
     VPC_DOMAIN_FIELD,
     VPC_ID_FIELD,
     VPC_PEER_FIELD,
+    VPC_PEER_KEEPALIVE_FIELD,
     VPC_PEER_LINK_FIELD,
     CheckReport,
     NetBoxReader,
@@ -48,6 +51,11 @@ FIELDS = {
         "boolean",
         "object type DCIM > Interface, type Boolean",
     ),
+    VPC_PEER_KEEPALIVE_FIELD: (
+        "dcim.interface",
+        "boolean",
+        "object type DCIM > Interface, type Boolean",
+    ),
 }
 
 
@@ -62,22 +70,45 @@ def _is_port_channel(name: str) -> bool:
     return name.lower().startswith("port-channel")
 
 
-def interface_values(inp: IngestInput, name: str) -> tuple[int | None, bool | None]:
-    """(vpc_id, vpc_peer_link) to send for an interface; None: not sent."""
+def keepalive_interface(inp: IngestInput) -> str | None:
+    """The interface the peer-keepalive is received on, while it's alive.
+
+    None: no vPC, no keepalive configured, keepalive down, or no interface
+    printed. Then `vpc_peer_keepalive` isn't sent and NetBox keeps what it
+    had: an outage doesn't wipe the marking (D46).
+    """
+    st = status(inp)
+    if st is None or not st.keepalive_alive or st.peer_keepalive is None:
+        return None
+    return st.peer_keepalive.receive_interface or None
+
+
+def interface_values(inp: IngestInput, name: str) -> tuple[int | None, bool | None, bool | None]:
+    """(vpc_id, vpc_peer_link, vpc_peer_keepalive) to send for an interface;
+    None: not sent."""
     st = status(inp)
     if st is None:
-        return None, None
+        return None, None, None
     vpc_id = next((v.vpc_id for v in st.vpcs if v.port_channel == name), None)
     peer_link = st.peer_link.port_channel if st.peer_link else None
-    return vpc_id, (name == peer_link) if _is_port_channel(name) else None
+    keepalive = keepalive_interface(inp)
+    return (
+        vpc_id,
+        (name == peer_link) if _is_port_channel(name) else None,
+        (name == keepalive) if keepalive is not None else None,
+    )
 
 
-def interface_fields(vpc_id: int | None, peer_link: bool | None) -> dict[str, Any]:
+def interface_fields(
+    vpc_id: int | None, peer_link: bool | None, keepalive: bool | None = None
+) -> dict[str, Any]:
     fields: dict[str, Any] = {}
     if vpc_id is not None:
         fields[VPC_ID_FIELD] = CustomFieldValue(integer=vpc_id)
     if peer_link is not None:
         fields[VPC_PEER_LINK_FIELD] = CustomFieldValue(boolean=peer_link)
+    if keepalive is not None:
+        fields[VPC_PEER_KEEPALIVE_FIELD] = CustomFieldValue(boolean=keepalive)
     return fields
 
 
@@ -117,6 +148,7 @@ def check(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
     report.updates.append(
         f"vPC domain {st.domain_id}: peer-link {peer_link}, {len(st.vpcs)} vPC(s) (D45)"
     )
+    _check_keepalive(inp, st, report)
     found = peer(inp)
     if found is not None:
         report.updates.append(f"vPC peer: {found[0]}")
@@ -125,6 +157,36 @@ def check(inp: IngestInput, reader: NetBoxReader, report: CheckReport) -> None:
             f"vPC peer not found: no single neighbour in NetBox on the peer-link "
             f"{st.peer_link.port_channel}'s ports; vpc_peer is set once it's there (D45)"
         )
+
+
+def _check_keepalive(inp: IngestInput, st: Any, report: CheckReport) -> None:
+    ka = st.peer_keepalive
+    if ka is None:
+        report.warnings.append("vPC peer-keepalive: no destination configured (D46)")
+        return
+    if not st.keepalive_alive:
+        report.warnings.append(
+            f"vPC peer-keepalive to {ka.destination} is {st.keepalive_status!r}: "
+            "vpc_peer_keepalive left as it is in NetBox (D46)"
+        )
+        return
+    name = ka.receive_interface
+    if not name:
+        report.warnings.append(
+            f"vPC peer-keepalive to {ka.destination}: no receive interface shown; "
+            "vpc_peer_keepalive left as it is in NetBox (D46)"
+        )
+        return
+    reported = (
+        {i.name for i in inp.snapshot.get("interfaces")} if interfaces.collected(inp) else set()
+    )
+    if name not in reported:
+        report.warnings.append(
+            f"vPC peer-keepalive is received on {name!r}, which isn't among the device's "
+            "interfaces: nothing marked (D46)"
+        )
+        return
+    report.updates.append(f"vPC peer-keepalive: received on {name} (D46)")
 
 
 def build_peer(inp: IngestInput) -> list[Any]:

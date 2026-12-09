@@ -35,6 +35,8 @@ VPC_DOMAIN_FIELD = "vpc_domain"
 VPC_PEER_FIELD = "vpc_peer"
 VPC_ID_FIELD = "vpc_id"
 VPC_PEER_LINK_FIELD = "vpc_peer_link"
+#: The interface the vPC peer-keepalive is received on (D46).
+VPC_PEER_KEEPALIVE_FIELD = "vpc_peer_keepalive"
 #: Host addresses looked up per request.
 ADDRESS_BATCH = 50
 
@@ -138,6 +140,7 @@ class InterfaceRecord:
     #: vPC custom fields (D45).
     vpc_id: int | None = None
     vpc_peer_link: bool | None = None
+    vpc_peer_keepalive: bool | None = None
     #: Its cable, and the (device, interface) at the cable's other end, or
     #: at the end of the path through any patch panels (D41).
     cable_id: int | None = None
@@ -575,6 +578,7 @@ def _interface(data: dict[str, Any]) -> InterfaceRecord:
         port_mode=(data.get("custom_fields") or {}).get(PORT_MODE_FIELD) or None,
         vpc_id=(data.get("custom_fields") or {}).get(VPC_ID_FIELD),
         vpc_peer_link=(data.get("custom_fields") or {}).get(VPC_PEER_LINK_FIELD),
+        vpc_peer_keepalive=(data.get("custom_fields") or {}).get(VPC_PEER_KEEPALIVE_FIELD),
         cable_id=_nested(data.get("cable"), "id"),
         link_peer=_far_interface(data.get("link_peers_type"), data.get("link_peers")),
         connected=_far_interface(
