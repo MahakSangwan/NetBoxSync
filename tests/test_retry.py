@@ -80,14 +80,32 @@ def test_what_never_reached_the_server() -> None:
     assert not retry.never_sent(requests.ReadTimeout())
 
 
-def send_with(monkeypatch: pytest.MonkeyPatch, errors: list[Exception], method: str) -> Any:
+class Response:
+    def __init__(self, status: int = 200, body_error: Exception | None = None) -> None:
+        self.status_code = status
+        self.reason = "Gateway Timeout" if status == 504 else "OK"
+        self.body_error = body_error
+
+    @property
+    def content(self) -> bytes:
+        if self.body_error:
+            raise self.body_error
+        return b"{}"
+
+
+def send_with(
+    monkeypatch: pytest.MonkeyPatch, errors: list[Any], method: str, final: Any = "response"
+) -> Any:
     seen: list[Any] = []
 
     def fake_send(self: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
         seen.append(kwargs.get("timeout"))
         if errors:
-            raise errors.pop(0)
-        return "response"
+            e = errors.pop(0)
+            if isinstance(e, Response):
+                return e
+            raise e
+        return Response() if final == "response" else final
 
     monkeypatch.setattr(HTTPAdapter, "send", fake_send)
     adapter = retry.RetryingAdapter(
@@ -99,13 +117,34 @@ def send_with(monkeypatch: pytest.MonkeyPatch, errors: list[Exception], method: 
 
 def test_reads_are_retried_on_any_network_error(monkeypatch: pytest.MonkeyPatch) -> None:
     got, seen = send_with(monkeypatch, [requests.ReadTimeout(), reset()], "GET")
-    assert got == "response"
+    assert got.status_code == 200
     assert seen == [retry.HTTP_TIMEOUT] * 3
+
+
+def test_a_drop_while_downloading_the_body_is_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    stalled = Response(body_error=requests.ConnectionError("Read timed out."))
+    cut = Response(body_error=requests.exceptions.ChunkedEncodingError("reset"))
+    got, seen = send_with(monkeypatch, [stalled, cut], "GET")
+    assert got.status_code == 200
+    assert len(seen) == 3
+    # A write whose answer was lost may have been applied: not repeated.
+    with pytest.raises(NetBoxError, match="gave up"):
+        send_with(monkeypatch, [Response(body_error=requests.ConnectionError("x"))], "POST")
+
+
+def test_a_gateway_timeout_on_a_read_is_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    got, seen = send_with(monkeypatch, [Response(504), Response(502)], "GET")
+    assert got.status_code == 200
+    assert len(seen) == 3
+    # On a write it's passed on as the HTTP error it is.
+    got, seen = send_with(monkeypatch, [Response(504)], "POST")
+    assert got.status_code == 504
+    assert len(seen) == 1
 
 
 def test_writes_are_retried_only_when_never_sent(monkeypatch: pytest.MonkeyPatch) -> None:
     got, _ = send_with(monkeypatch, [refused()], "POST")
-    assert got == "response"
+    assert got.status_code == 200
     # A write that may have arrived isn't repeated: the device fails instead.
     with pytest.raises(NetBoxError, match="gave up"):
         send_with(monkeypatch, [requests.ReadTimeout()], "POST")

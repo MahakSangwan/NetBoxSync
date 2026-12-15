@@ -84,15 +84,36 @@ def never_sent(exc: BaseException) -> bool:
     return isinstance(reason, (NewConnectionError, ConnectTimeoutError))
 
 
+#: A proxy in front of the server answering for it while it can't reach it.
+_GATEWAY_STATUSES = frozenset({502, 503, 504})
+#: What a dropped network gives, in the request or while downloading the
+#: body (a stalled download is a ConnectionError, a reset one a
+#: ChunkedEncodingError).
+_NETWORK_ERRORS = (
+    requests.ConnectionError,
+    requests.Timeout,
+    requests.exceptions.ChunkedEncodingError,
+)
+
+
+class GatewayError(Exception):
+    """A read answered 502, 503 or 504; retried like a network error."""
+
+    def __init__(self, response: Any) -> None:
+        super().__init__(f"HTTP {response.status_code} {response.reason}")
+        self.response = response
+
+
 def network_error(exc: BaseException) -> bool:
-    return isinstance(exc, (requests.ConnectionError, requests.Timeout))
+    return isinstance(exc, (*_NETWORK_ERRORS, GatewayError))
 
 
 class RetryingAdapter(HTTPAdapter):
     """Timeouts and retries for every request a `requests` session sends.
 
     Reads (and, with `repeat_all`, every request) are retried on any network
-    error; other writes only when they never reached the server. When it
+    error, including one while downloading the body, and on a gateway's 502,
+    503 or 504; other writes only when they never reached the server. When it
     gives up, `give_up(exc)` is raised in place of the `requests` error.
     """
 
@@ -118,16 +139,28 @@ class RetryingAdapter(HTTPAdapter):
         def transient(exc: Exception) -> bool:
             return network_error(exc) if safe else never_sent(exc)
 
+        def attempt() -> Any:
+            response = super(RetryingAdapter, self).send(request, *args, **kwargs)
+            if not kwargs.get("stream"):
+                # The body too: requests downloads it after this returns, where a
+                # drop mid-download would escape the retry.
+                _ = response.content
+            if safe and response.status_code in _GATEWAY_STATUSES:
+                raise GatewayError(response)
+            return response
+
         path = (request.path_url or "").split("?", 1)[0]
         try:
             return retry(
                 f"{request.method} {path}",
-                lambda: super(RetryingAdapter, self).send(request, *args, **kwargs),
+                attempt,
                 transient,
                 window=self._window,
                 sleep=self._sleep,
             )
-        except (requests.ConnectionError, requests.Timeout) as exc:
+        except GatewayError as exc:
+            return exc.response  # reported as the HTTP error it is
+        except _NETWORK_ERRORS as exc:
             raise self._give_up(exc) from exc
 
 
