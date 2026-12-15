@@ -14,9 +14,11 @@ import time
 from pathlib import Path
 
 from netsdk.core import (
+    AuthenticationError,
     Device,
     DeviceConnectionError,
     DeviceTimeoutError,
+    HostKeyError,
     NetSDKError,
     NotSupportedError,
 )
@@ -38,6 +40,17 @@ DEVICE_TIMEOUT = 120.0
 
 class CollectError(Exception):
     """Collection stopped; no snapshot was written."""
+
+
+def collect_transient(exc: Exception) -> bool:
+    """Lost or never made the connection, or timed out: worth another try
+    (D49). Not a refused login or a wrong host key."""
+    cause = exc.__cause__
+    return (
+        isinstance(exc, CollectError)
+        and isinstance(cause, (DeviceConnectionError, DeviceTimeoutError))
+        and not isinstance(cause, (AuthenticationError, HostKeyError))
+    )
 
 
 def open_device(device_file: DeviceFile, session_log_dir: Path) -> Device:

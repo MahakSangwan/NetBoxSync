@@ -17,10 +17,14 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import grpc
+import requests
+from netboxlabs.diode.sdk import client as diode_client
 from netboxlabs.diode.sdk.chunking import create_message_chunks
 from netboxlabs.diode.sdk.client import DiodeClient, DiodeDryRunClient
+from netboxlabs.diode.sdk.exceptions import DiodeClientError
 
 from netboxsync import __version__
+from netboxsync.retry import RETRY_WINDOW, RetryingAdapter, mount, retry
 from netboxsync.tls import warn_if_overridden
 
 log = logging.getLogger(__name__)
@@ -54,6 +58,35 @@ def new_run_id() -> str:
     return str(uuid.uuid4())
 
 
+#: gRPC codes a dropped network gives; a resend is harmless, Diode matches
+#: what it receives (D49).
+_TRANSIENT_CODES = frozenset({grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED})
+
+
+def _transient(exc: Exception) -> bool:
+    return isinstance(exc, DiodeClientError) and exc.status_code in _TRANSIENT_CODES
+
+
+def _login_with_timeouts() -> None:
+    """Give the SDK's login (a `requests` POST with no timeout, also repeated
+    when the token expires mid-run) timeouts and retries (D49). The SDK has
+    no option for it, so its session setup is wrapped; the test fails if the
+    SDK renames it."""
+    auth = diode_client._DiodeAuthentication
+    original = auth._configure_auth_session
+    if getattr(original, "_netboxsync", False):
+        return
+
+    def configure(self: Any, session: requests.Session) -> Any:
+        result = original(self, session)
+        # The token request is safe to repeat; the SDK reports what's raised.
+        mount(session, RetryingAdapter(lambda exc: exc, repeat_all=True))
+        return result
+
+    configure._netboxsync = True  # type: ignore[attr-defined]
+    setattr(auth, "_configure_auth_session", configure)  # noqa: B010
+
+
 class DiodeIngester:
     """The real Diode client.
 
@@ -67,6 +100,7 @@ class DiodeIngester:
         self.target = target
         warn_if_overridden(DIODE_CERT_FILE_ENV)
         warn_if_tls_verify_skipped()
+        _login_with_timeouts()
         try:
             self._client = DiodeClient(target=target, app_name=APP_NAME, app_version=__version__)
         except Exception as exc:  # the SDK raises several unrelated types here
@@ -86,7 +120,17 @@ class DiodeIngester:
             ) from None
 
     def ingest(self, entities: Any, *, metadata: dict[str, Any] | None = None) -> Any:
-        return self._client.ingest(entities=entities, metadata=metadata)
+        try:
+            return retry(
+                f"Diode ingest to {self.target}",
+                lambda: self._client.ingest(entities=entities, metadata=metadata),
+                _transient,
+            )
+        except DiodeClientError as exc:
+            hint = f" for {RETRY_WINDOW / 60:.0f} min" if _transient(exc) else ""
+            raise IngestError(
+                f"Diode ingest to {self.target} failed{hint}: {exc.status_code}: {exc.details}"
+            ) from exc
 
     def close(self) -> None:
         self._client.close()  # type: ignore[no-untyped-call]

@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import TextIO
 
 from netboxsync import __version__, cables, ingest
-from netboxsync.collect import CollectError, collect, open_device
+from netboxsync.collect import CollectError, collect, collect_transient, open_device
 from netboxsync.config import ConfigError, DeviceFile, load_device_file
 from netboxsync.device_types import import_types
 from netboxsync.diode import DryRunIngester, IngestError, connect, new_run_id, send
@@ -34,6 +34,7 @@ from netboxsync.netbox import (
     check_device_file,
 )
 from netboxsync.netbox_write import PynetboxWriter
+from netboxsync.retry import retry
 from netboxsync.settings import load_settings, strip_domain
 from netboxsync.snapshot import (
     GetterStatus,
@@ -309,8 +310,9 @@ def _check_command(args: argparse.Namespace) -> int:
 
 def _check_runs(args: argparse.Namespace, runs: list[DeviceRun]) -> None:
     reader = PynetboxReader.from_env()
-    for run in runs:
+    for number, run in enumerate(runs, start=1):
         assert run.device_file is not None
+        log.info("%s: [%d/%d] checking", run.label, number, len(runs))
         try:
             _, snapshot = _snapshot(args, run.device_file, run.label)
             inp: IngestInput | None = resolve(
@@ -359,7 +361,7 @@ def _collect(args: argparse.Namespace) -> int:
 def _collect_runs(args: argparse.Namespace, runs: list[DeviceRun]) -> None:
     log.info("collecting %d device(s), %d at a time", len(runs), args.workers)
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        list(pool.map(lambda r: _collect_one(r, args), runs))
+        list(pool.map(lambda nr: _collect_one(nr[1], args, nr[0], len(runs)), enumerate(runs, 1)))
 
 
 def wanted_types(snapshots: Mapping[str, Snapshot]) -> dict[tuple[str, str], list[str]]:
@@ -565,11 +567,21 @@ class _Tally(logging.Handler):
             run.warnings += 1
 
 
-def _collect_one(run: DeviceRun, args: argparse.Namespace) -> None:
+def _collect_one(run: DeviceRun, args: argparse.Namespace, number: int, total: int) -> None:
     assert run.device_file is not None
+    log.info("%s: [%d/%d] collecting", run.label, number, total)
+    device_file = run.device_file
     try:
-        device = open_device(run.device_file, args.session_log_dir)
-        snapshot = collect(device, DRIVERS[run.device_file.driver], run.label)
+        # A fresh session each try: the old one can't be trusted (D8, D49).
+        snapshot = retry(
+            f"{run.label}: collect",
+            lambda: collect(
+                open_device(device_file, args.session_log_dir),
+                DRIVERS[device_file.driver],
+                run.label,
+            ),
+            collect_transient,
+        )
         if not _hostname_ok(args, run, snapshot):
             return
         run.snapshot_path = write_snapshot(snapshot, args.snapshot_dir)
@@ -665,7 +677,8 @@ def _run_ingest(args: argparse.Namespace, runs: list[DeviceRun]) -> None:
 
     args.hostnames = _hostnames(ready)
     run_id = new_run_id()
-    for run in ready:
+    for number, run in enumerate(ready, start=1):
+        log.info("%s: [%d/%d] ingesting", run.label, number, len(ready))
         try:
             run.done = _ingest_one(args, run, reader, run_id)
         except (NetBoxError, IngestError) as exc:

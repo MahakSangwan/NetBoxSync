@@ -19,6 +19,7 @@ from typing import Any, Protocol
 import pynetbox
 
 from netboxsync.config import Creatable, DeviceFile
+from netboxsync.retry import RETRY_WINDOW, RetryingAdapter, mount
 from netboxsync.tls import ca_file_from_env, warn_if_overridden
 
 NETBOX_URL_ENV = "NETBOX_URL"
@@ -310,6 +311,15 @@ def api_from_env(token_env: str) -> Any:
     if not url or not token:
         raise NetBoxError(f"set {NETBOX_URL_ENV} and {token_env}")
     api = pynetbox.api(url, token=token)
+    # A silent connection (VPN or wifi drop) fails and is retried, not hung on (D49).
+    mount(
+        api.http_session,
+        RetryingAdapter(
+            lambda exc: NetBoxError(
+                f"NetBox at {url} unreachable for {RETRY_WINDOW / 60:.0f} min: {exc}"
+            )
+        ),
+    )
     try:
         ca_file = ca_file_from_env(NETBOX_CA_FILE_ENV)
     except FileNotFoundError as exc:

@@ -130,6 +130,14 @@ whose hostname isn't its file's name, ignoring case and any domain listed in
 `netboxsync.yaml`, and doesn't write its snapshot: `sw1.yaml` must reach `sw1`
 (or `sw1.company.com`). It catches a device file pointing at the wrong
 address (D43).
+
+Network drops (wifi, VPN) are ridden out (D49): every NetBox, Diode and SSH
+call has a timeout, and one that fails because the network is gone is
+retried with a warning, 5 s to 60 s apart, for up to five minutes. After that
+the device fails and the run goes on to the next; every step is idempotent,
+so rerunning the whole list is safe. Each device's first line shows where the
+run is (`[37/100]`).
+
 Snapshots, session logs and dry-run output are written under the current
 directory and are gitignored.
 
