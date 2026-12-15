@@ -15,6 +15,7 @@ from netsdk.cisco.ios import (
     IOSVLAN,
     CiscoIOS,
     IOSFacts,
+    IOSHSRPGroup,
     IOSInterface,
     IOSNeighbor,
     IOSStackMember,
@@ -26,6 +27,7 @@ from netsdk.cisco.nxos import (
     NXOSVLAN,
     CiscoNXOS,
     NXOSFacts,
+    NXOSHSRPGroup,
     NXOSInterface,
     NXOSNeighbor,
     NXOSPortChannel,
@@ -61,6 +63,7 @@ DRIVERS: Mapping[str, Driver] = {
             "inventory": list[InventoryItem],
             "neighbors": list[IOSNeighbor],
             "vtp_status": IOSVTPStatus,
+            "hsrp_groups": list[IOSHSRPGroup],
         },
     ),
     "cisco-nxos": Driver(
@@ -79,6 +82,7 @@ DRIVERS: Mapping[str, Driver] = {
             "port_channels": list[NXOSPortChannel],
             "vpc_status": NXOSVPCStatus,
             "fexes": list[NXOSFEX],
+            "hsrp_groups": list[NXOSHSRPGroup],
         },
     ),
 }
