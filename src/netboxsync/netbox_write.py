@@ -65,6 +65,22 @@ class AddressWriter(Protocol):
     def update_ip_address(self, address_id: int, fields: dict[str, Any]) -> None: ...
 
 
+class FHRPWriter(Protocol):
+    """FHRP groups, their assignments and virtual addresses (D48)."""
+
+    def create_ip_address(self, fields: dict[str, Any]) -> int: ...
+
+    def update_ip_address(self, address_id: int, fields: dict[str, Any]) -> None: ...
+
+    def create_fhrp_group(self, fields: dict[str, Any]) -> int: ...
+
+    def update_fhrp_group(self, group_id: int, fields: dict[str, Any]) -> None: ...
+
+    def create_fhrp_assignment(self, fields: dict[str, Any]) -> int: ...
+
+    def update_fhrp_assignment(self, assignment_id: int, fields: dict[str, Any]) -> None: ...
+
+
 class CableWriter(Protocol):
     def delete_cable(self, cable_id: int) -> None:
         """Delete a cable; one already gone is fine."""
@@ -89,7 +105,7 @@ class StackWriter(Protocol):
         ...
 
 
-class SliceWriter(AddressWriter, CableWriter, PlaceholderWriter, StackWriter, Protocol):
+class SliceWriter(AddressWriter, CableWriter, PlaceholderWriter, StackWriter, FHRPWriter, Protocol):
     """What the slices that write through the NetBox API need."""
 
 
@@ -161,6 +177,32 @@ class PynetboxWriter:
         self._call(
             f"updating IP address #{address_id}",
             lambda: self._api.ipam.ip_addresses.update([{"id": address_id, **fields}]),
+        )
+
+    def create_fhrp_group(self, fields: dict[str, Any]) -> int:
+        record = self._call(
+            f"creating FHRP group {fields.get('protocol')} {fields.get('group_id')}",
+            lambda: self._api.ipam.fhrp_groups.create(**fields),
+        )
+        return int(record.id)
+
+    def update_fhrp_group(self, group_id: int, fields: dict[str, Any]) -> None:
+        self._call(
+            f"updating FHRP group #{group_id}",
+            lambda: self._api.ipam.fhrp_groups.update([{"id": group_id, **fields}]),
+        )
+
+    def create_fhrp_assignment(self, fields: dict[str, Any]) -> int:
+        record = self._call(
+            f"assigning FHRP group #{fields.get('group')}",
+            lambda: self._api.ipam.fhrp_group_assignments.create(**fields),
+        )
+        return int(record.id)
+
+    def update_fhrp_assignment(self, assignment_id: int, fields: dict[str, Any]) -> None:
+        self._call(
+            f"updating FHRP group assignment #{assignment_id}",
+            lambda: self._api.ipam.fhrp_group_assignments.update([{"id": assignment_id, **fields}]),
         )
 
     def set_master(self, chassis_id: int, device_id: int) -> None:

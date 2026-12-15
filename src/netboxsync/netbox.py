@@ -160,6 +160,29 @@ class IPAddressRecord:
     device_id: int | None
     device: str | None
     interface: str | None
+    #: The FHRP group it's a virtual address of, if any (D48).
+    fhrp_group_id: int | None = None
+
+
+@dataclass(frozen=True)
+class FHRPGroupRecord:
+    id: int
+    #: NetBox's value: "hsrp", "vrrp2", ...
+    protocol: str
+    group_id: int
+    name: str
+
+
+@dataclass(frozen=True)
+class FHRPAssignmentRecord:
+    id: int
+    #: The FHRP group's NetBox id.
+    group: int
+    #: The device interface it's on; None for a VM interface.
+    interface_id: int | None
+    device: str | None
+    interface: str | None
+    priority: int
 
 
 @dataclass(frozen=True)
@@ -266,6 +289,17 @@ class NetBoxReader(Protocol):
 
     def vlans(self, vids: Sequence[int]) -> list[VLANRecord]:
         """Every VLAN with any of these VIDs, global or not."""
+        ...
+
+    def fhrp_groups(self, ids: Sequence[int]) -> list[FHRPGroupRecord]:
+        """The FHRP groups with these NetBox ids."""
+        ...
+
+    def fhrp_assignments(
+        self, *, groups: Sequence[int] | None = None, device_id: int | None = None
+    ) -> list[FHRPAssignmentRecord]:
+        """FHRP group assignments of any of these groups, or on a device's
+        interfaces (a virtual chassis's members' too)."""
         ...
 
 
@@ -448,6 +482,45 @@ class PynetboxReader:
             for r in (dict(x) for x in records)
         ]
 
+    def fhrp_groups(self, ids: Sequence[int]) -> list[FHRPGroupRecord]:
+        ids = sorted(set(ids))
+        found: list[FHRPGroupRecord] = []
+        for start in range(0, len(ids), ADDRESS_BATCH):
+            batch = ids[start : start + ADDRESS_BATCH]
+            records = self._list(
+                "FHRP groups", partial(self._api.ipam.fhrp_groups.filter, id=batch)
+            )
+            found.extend(
+                FHRPGroupRecord(
+                    id=r["id"],
+                    protocol=_value(r.get("protocol")),
+                    group_id=r["group_id"],
+                    name=r.get("name") or "",
+                )
+                for r in (dict(x) for x in records)
+            )
+        return found
+
+    def fhrp_assignments(
+        self, *, groups: Sequence[int] | None = None, device_id: int | None = None
+    ) -> list[FHRPAssignmentRecord]:
+        if (groups is None) == (device_id is None):
+            raise ValueError("fhrp_assignments() takes groups or device_id")
+        endpoint = self._api.ipam.fhrp_group_assignments
+        if device_id is not None:
+            calls = [partial(endpoint.filter, device_id=device_id)]
+        else:
+            ids = sorted(set(groups or ()))
+            calls = [
+                partial(endpoint.filter, group_id=ids[start : start + ADDRESS_BATCH])
+                for start in range(0, len(ids), ADDRESS_BATCH)
+            ]
+        return [
+            _fhrp_assignment(dict(r))
+            for call in calls
+            for r in self._list("FHRP assignments", call)
+        ]
+
     def vlans(self, vids: Sequence[int]) -> list[VLANRecord]:
         vids = sorted(set(vids))
         found: list[VLANRecord] = []
@@ -558,6 +631,25 @@ def _ip_address(data: dict[str, Any]) -> IPAddressRecord:
         device_id=_nested(device, "id"),
         device=_nested(device),
         interface=assigned.get("name") if on_interface and assigned else None,
+        fhrp_group_id=(
+            data.get("assigned_object_id")
+            if data.get("assigned_object_type") == "ipam.fhrpgroup"
+            else None
+        ),
+    )
+
+
+def _fhrp_assignment(data: dict[str, Any]) -> FHRPAssignmentRecord:
+    on_device = data.get("interface_type") == "dcim.interface"
+    interface = data.get("interface") if on_device else None
+    interface = interface if isinstance(interface, dict) else {}
+    return FHRPAssignmentRecord(
+        id=data["id"],
+        group=int(_nested(data.get("group"), "id")),
+        interface_id=data.get("interface_id") if on_device else None,
+        device=_nested(interface.get("device")),
+        interface=interface.get("name"),
+        priority=int(data.get("priority") or 0),
     )
 
 

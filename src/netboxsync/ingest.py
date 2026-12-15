@@ -14,7 +14,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from netboxsync import addresses, cables, devices, interfaces, macs, stacks, vlans, vpc
+from netboxsync import addresses, cables, devices, fhrp, interfaces, macs, stacks, vlans, vpc
 from netboxsync.config import DeviceFile
 from netboxsync.inputs import FEXType, IngestInput, InterfaceView
 from netboxsync.netbox import CheckReport, DeviceTypeRecord, NetBoxReader
@@ -85,6 +85,10 @@ def _verify_vrfs(inp: IngestInput, reader: NetBoxReader, timeout: float) -> list
 
 def _verify_shared(inp: IngestInput, reader: NetBoxReader, timeout: float) -> list[str]:
     return addresses.verify(inp, reader, timeout=timeout, shared=True)
+
+
+def _verify_fhrp(inp: IngestInput, reader: NetBoxReader, timeout: float) -> list[str]:
+    return fhrp.verify(inp, reader, timeout=timeout)
 
 
 def _nothing_for_diode(inp: IngestInput) -> list[Any]:
@@ -175,6 +179,8 @@ SLICES: list[Slice] = [
     ),
     Slice("IP addresses", addresses.build, addresses.check, _verify_addresses),
     Slice("primary IP", addresses.build_primary, _checked_with_addresses, _verify_primary),
+    # After the addresses (prefix lengths, VRFs); Diode would merge groups by number (D48).
+    Slice("FHRP groups", _nothing_for_diode, fhrp.check, _verify_fhrp, write=fhrp.write),
     # Neighbours NetBox doesn't have; then their ports, once the device is there (D41).
     Slice(
         "placeholders",

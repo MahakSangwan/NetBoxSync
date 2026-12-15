@@ -11,6 +11,8 @@ from netboxsync.netbox import (
     CustomFieldRecord,
     DeviceRecord,
     DeviceTypeRecord,
+    FHRPAssignmentRecord,
+    FHRPGroupRecord,
     InterfaceRecord,
     IPAddressRecord,
     MACAddressRecord,
@@ -57,6 +59,8 @@ class FakeNetBox:
         #: site id -> VLANs
         self.vlan_list = vlans or []
         self.chassis: list[VirtualChassisRecord] = []
+        self.fhrp_group_list: list[FHRPGroupRecord] = []
+        self.fhrp_assignment_list: list[FHRPAssignmentRecord] = []
 
     def find(
         self, kind: Creatable, name: str, *, site_id: int | None = None, ignore_case: bool = False
@@ -138,6 +142,20 @@ class FakeNetBox:
 
     def vlans(self, vids: Sequence[int]) -> list[VLANRecord]:
         return [v for v in self.vlan_list if v.vid in vids]
+
+    def fhrp_groups(self, ids: Sequence[int]) -> list[FHRPGroupRecord]:
+        return [g for g in self.fhrp_group_list if g.id in ids]
+
+    def fhrp_assignments(
+        self, *, groups: Sequence[int] | None = None, device_id: int | None = None
+    ) -> list[FHRPAssignmentRecord]:
+        ports = {i.id for i in self.interface_list.get(device_id or -1, [])}
+        return [
+            a
+            for a in self.fhrp_assignment_list
+            if (groups is not None and a.group in groups)
+            or (device_id is not None and a.interface_id in ports)
+        ]
 
 
 #: The type of the conftest device, as import-types leaves it in NetBox.
